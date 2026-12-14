@@ -489,3 +489,15 @@ test('T5-B5: normalizeTarget strips trailing separators (not from a root) and is
   assert.equal(prot('linux', '/var/tmp/x/', { scope: ['/var/tmp'] }).protected, false);
   assert.equal(prot('linux', '/etc/', { scope: ['/'] }).protected, true);
 });
+
+// ---- task 5 fix round 1: a backslash is a separator on win32 only ----
+
+test('F1: on POSIX a trailing backslash is part of the file name, not a separator', () => {
+  assert.equal(normalizeTarget('/a/b\\', 'linux'), '/a/b\\');
+  assert.equal(normalizeTarget('/a/b\\', 'darwin'), '/a/b\\');
+  assert.equal(normalizeTarget('/a/b\\/', 'linux'), '/a/b\\');
+  assert.equal(normalizeTarget('C:\\a\\b\\', 'win32'), 'C:\\a\\b');
+  // `~\x` is not a home-relative path on POSIX, but is on win32
+  assert.equal(isSensitive('~\\.ssh', { platform: 'linux', home: LIN_HOME, env: {} }), false);
+  assert.equal(isSensitive('~\\.ssh', { platform: 'win32', home: WIN_HOME, env: WIN_ENV }), true);
+});
