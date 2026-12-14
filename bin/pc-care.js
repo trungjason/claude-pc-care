@@ -6,8 +6,14 @@ const path = require('path');
 const USAGE = `Usage: pc-care <command> [options]
 
 Commands:
-  --version    Print the pc-care version
+  run start|end|status    Open, close or inspect a session's run
+  --version               Print the pc-care version
 `;
+
+// One line per subcommand; each module exports async (args, io) -> exit code.
+const COMMANDS = {
+  run: require('../lib/cli/run'),
+};
 
 function version() {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
@@ -16,11 +22,12 @@ function version() {
 
 // io = { stdin, stdout, stderr, env }; resolves to the process exit code.
 async function main(argv, io) {
-  const [cmd] = argv;
+  const [cmd, ...rest] = argv;
   if (cmd === '--version') {
     io.stdout.write(version() + '\n');
     return 0;
   }
+  if (Object.hasOwn(COMMANDS, cmd)) return COMMANDS[cmd](rest, io);
   io.stderr.write(USAGE);
   return 2;
 }
@@ -31,7 +38,12 @@ if (require.main === module) {
     stdout: process.stdout,
     stderr: process.stderr,
     env: process.env,
-  }).then((code) => { process.exitCode = code; });
+  })
+    .then((code) => { process.exitCode = code; })
+    .catch((e) => {
+      process.stderr.write(`pc-care: ${e && e.message ? e.message : e}\n`);
+      process.exitCode = 1;
+    });
 }
 
 module.exports = { main };
