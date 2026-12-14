@@ -1,0 +1,16 @@
+D:\ scan: 48.2 GB reclaimable
+
+🟢 SAFE: rebuilds itself (21.4 GB)
+   12.1 GB  npm / pip / NuGet caches [a000000001]
+    6.0 GB  Windows Temp + browser caches [a000000002]
+    3.3 GB  Thumbnail cache + crash dumps [a000000003]
+🟡 CHECK FIRST (18.9 GB)
+    9.2 GB  Leftovers: C:\ProgramData\OldApp  (no installed program matches) [b000000001]
+    7.1 GB  Old installers in Downloads (>90 days) [b000000002]
+    2.6 GB  Old Docker images [b000000003]
+🟠 YOUR CALL (7.9 GB)
+    5.4 GB  Unused program: Foo Studio (last run ~14 months ago, confidence: medium) [c000000001]
+    2.5 GB  Large old file: archive.iso [c000000002]
+🔴 HANDS OFF
+   hiberfil.sys 12.0 GB → how to turn hibernation off, if you want
+⚠  ~\AppData\Roaming\x9svc.exe: unsigned, auto-starts → run security-scan
