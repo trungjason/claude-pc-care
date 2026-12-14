@@ -78,5 +78,9 @@
     "pagefile.sys",
     "hiberfil.sys",
     "swapfile.sys"
+  ],
+  "volumeSystemFolders": [
+    "system volume information",
+    "$recycle.bin"
   ]
 }

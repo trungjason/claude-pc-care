@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isProtected, isSensitive } = require('../lib/protect');
+const { isProtected, isSensitive, normalizeTarget } = require('../lib/protect');
 
 // Home paths are built from pieces so no personal-path literal lands in the repo (privacy test).
 const WIN_HOME = ['C:', '\\Users\\alice'].join('');
@@ -396,4 +396,96 @@ test('I4: more OS directories are protected; cache/log/tmp stay open', () => {
     assert.equal(prot('win32', p, { scope: ['C:\\', 'D:\\'] }).protected, true, p);
   }
   assert.equal(prot('win32', 'D:\\data\\pagefile.sys', { scope: ['D:\\'] }).protected, false);
+});
+
+// ---- task 5 carry-over (quarantine roots, volumes, other profiles, link scope, normalisation) ----
+
+test('T5-B1: every root recorded in the quarantine index is protected, whatever it is called', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-qidx-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const data = path.join(dir, 'data');
+  const root = path.join(dir, 'vol', 'odd-root-name');
+  const other = path.join(dir, 'vol', 'other-dir');
+  fs.mkdirSync(path.join(data, 'quarantine'), { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  const o = { platform: process.platform, home: path.join(dir, 'h', 'home'), env: { PC_CARE_HOME: data }, scope: [path.join(dir, 'vol')] };
+  // no index yet: nothing recorded, so the odd name is just a folder
+  assert.equal(isProtected(path.join(root, 'run1', 'f'), o).protected, false);
+  fs.writeFileSync(path.join(data, 'quarantine', 'index.json'), JSON.stringify({ roots: [root] }));
+  const r = isProtected(path.join(root, 'run1', 'f'), o);
+  assert.equal(r.protected, true);
+  assert.match(r.reason, /quarantine/);
+  assert.equal(isProtected(root, o).protected, true);
+  assert.equal(isProtected(other, o).protected, false);
+  // a corrupt index never throws and never un-protects the fixed rules
+  fs.writeFileSync(path.join(data, 'quarantine', 'index.json'), '{nope');
+  assert.equal(isProtected(path.join(dir, 'vol', 'x'), o).protected, false);
+  assert.equal(isProtected(path.join(dir, 'vol', '.pc-care-quarantine', 'x'), o).protected, true);
+});
+
+test('T5-B2: bare volume roots and UNC share roots are protected; system folders on any volume', () => {
+  const both = { scope: ['D:\\', '\\\\nohost.invalid\\share'] };
+  for (const p of ['D:\\', 'd:', 'E:/', '\\\\nohost.invalid\\share', '\\\\nohost.invalid\\share\\']) {
+    assert.equal(prot('win32', p, { scope: ['D:\\', 'E:\\', '\\\\nohost.invalid\\share'] }).protected, true, p);
+  }
+  for (const p of ['D:\\System Volume Information\\x', 'D:\\system volume information', 'E:\\$Recycle.Bin\\S-1-5\\a', 'D:\\$RECYCLE.BIN']) {
+    assert.equal(prot('win32', p, { scope: ['D:\\', 'E:\\'] }).protected, true, p);
+  }
+  assert.equal(prot('win32', 'D:\\data\\a', both).protected, false);
+  assert.equal(prot('win32', '\\\\nohost.invalid\\share\\data\\a', both).protected, false);
+  assert.equal(prot('win32', 'D:\\data\\$Recycle.Bin', both).protected, false);
+});
+
+test('T5-B3: other users\' profiles are protected (siblings of home), except Public / Shared', () => {
+  const winParent = 'C:\\Users';
+  assert.equal(prot('win32', winParent + '\\bob\\Downloads\\x').protected, true);
+  assert.equal(prot('win32', winParent + '\\bob').protected, true);
+  assert.equal(prot('win32', winParent + '\\BOB\\x').protected, true);
+  assert.equal(prot('win32', winParent + '\\Public\\Downloads\\x').protected, false);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads\\x').protected, false);
+  assert.equal(prot('darwin', '/Users/bob/Downloads/x').protected, true);
+  assert.equal(prot('darwin', '/Users/Shared/x').protected, false);
+  assert.equal(prot('linux', '/home/bob/.cache/x').protected, true);
+  assert.equal(prot('linux', '/home/Shared/x').protected, true, 'Shared is exempt only on macOS');
+  assert.equal(prot('linux', '/home/u/.cache/x').protected, false);
+  // a home directly under a root has no "sibling profiles": do not protect the world
+  const rootHome = { home: '/root', scope: ['/var/tmp', '/opt'] };
+  assert.equal(prot('linux', '/var/tmp/x', rootHome).protected, false);
+  assert.equal(prot('linux', '/opt/x', rootHome).protected, false);
+  assert.equal(prot('win32', 'D:\\data\\x', { home: 'D:\\alice', scope: ['D:\\'] }).protected, false);
+});
+
+test('T5-B4: an entry inside scope whose link target lies outside scope is refused', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-lscope-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const inside = path.join(dir, 'inside');
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(inside);
+  fs.mkdirSync(outside);
+  try {
+    fs.symlinkSync(outside, path.join(inside, 'link'), 'junction');
+  } catch {
+    t.skip('cannot create symlinks here');
+    return;
+  }
+  fs.mkdirSync(path.join(inside, 'real'));
+  const o = { platform: process.platform, home: path.join(dir, 'h', 'home'), env: {}, scope: [inside] };
+  const r = isProtected(path.join(inside, 'link'), o);
+  assert.deepEqual(r, { protected: true, reason: 'link target outside scope' });
+  assert.equal(isProtected(path.join(inside, 'real'), o).protected, false);
+});
+
+test('T5-B5: normalizeTarget strips trailing separators (not from a root) and isProtected judges the same path', () => {
+  assert.equal(normalizeTarget('C:\\x\\y\\', 'win32'), 'C:\\x\\y');
+  assert.equal(normalizeTarget('C:\\x\\y\\\\', 'win32'), 'C:\\x\\y');
+  assert.equal(normalizeTarget('C:/x/y/', 'win32'), 'C:/x/y');
+  assert.equal(normalizeTarget('C:\\', 'win32'), 'C:\\');
+  assert.equal(normalizeTarget('\\\\srv\\share\\', 'win32'), '\\\\srv\\share\\');
+  assert.equal(normalizeTarget('/a/b//', 'linux'), '/a/b');
+  assert.equal(normalizeTarget('/', 'linux'), '/');
+  assert.equal(normalizeTarget('/a/b', 'linux'), '/a/b');
+  assert.equal(normalizeTarget(5, 'linux'), 5);
+  assert.equal(prot('linux', '/var/tmp/x/', { scope: ['/var/tmp'] }).protected, false);
+  assert.equal(prot('linux', '/etc/', { scope: ['/'] }).protected, true);
 });

@@ -7,12 +7,16 @@ const USAGE = `Usage: pc-care <command> [options]
 
 Commands:
   run start|end|status    Open, close or inspect a session's run
+  quarantine list|purge   Show quarantined batches, or permanently empty them
+  restore <run-id> [ids]  Put quarantined items back
   --version               Print the pc-care version
 `;
 
 // One line per subcommand; each module exports async (args, io) -> exit code.
 const COMMANDS = {
   run: require('../lib/cli/run'),
+  quarantine: require('../lib/cli/quarantine'),
+  restore: require('../lib/cli/restore'),
 };
 
 function version() {

@@ -180,3 +180,40 @@ test('tmpHome(t) registers cleanup and restores PC_CARE_HOME', async (t) => {
   assert.equal(fs.existsSync(dir), false);
   assert.equal(process.env.PC_CARE_HOME, prev);
 });
+
+// ---- task 5 carry-over: run start argument validation ----
+
+test('CLI run start: needs at least one non-empty string --scope', async (t) => {
+  const env = envFor(t);
+  const base = ['run', 'start', '--session', 's1', '--skill', 'disk-cleanup'];
+  const cases = [
+    base,
+    [...base, '--scope'],
+    [...base, '--scope='],
+    [...base, '--scope', '   '],
+    [...base, '--scope', '/a', '--scope'],
+    [...base, '--scope', '/a', '--scope='],
+  ];
+  for (const argv of cases) {
+    const c = capture(env);
+    assert.equal(await main(argv, c.io), 1, argv.join(' '));
+    assert.deepEqual(c.out, [], argv.join(' '));
+    assert.match(c.err.join(''), /--scope/, argv.join(' '));
+  }
+  assert.equal(fs.existsSync(paths(env).runs), false, 'no run is created when scope is rejected');
+});
+
+test('CLI run start: repeating --session or --skill says "given more than once"', async (t) => {
+  const env = envFor(t);
+  const cases = [
+    [['run', 'start', '--session', 'a', '--session', 'b', '--skill', 'disk-cleanup', '--scope', '/a'], '--session'],
+    [['run', 'start', '--session', 'a', '--skill', 'disk-cleanup', '--skill', 'security-scan', '--scope', '/a'], '--skill'],
+    [['run', 'status', '--session', 'a', '--session', 'b'], '--session'],
+  ];
+  for (const [argv, flag] of cases) {
+    const c = capture(env);
+    assert.equal(await main(argv, c.io), 1, argv.join(' '));
+    assert.match(c.err.join(''), new RegExp(`${flag} given more than once`), argv.join(' '));
+    assert.doesNotMatch(c.err.join(''), /required/);
+  }
+});
