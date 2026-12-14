@@ -1,0 +1,189 @@
+'use strict';
+// Plan approval: selectors, irreversible gating, roll-ups, summary, CLI.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { startRun, runDir } = require('../lib/runs');
+const { approvePlan, loadPlan, summarizePlan } = require('../lib/plan');
+const { main } = require('../bin/pc-care');
+const { tmpHome } = require('./helpers/tmp');
+
+const NOW = new Date('2026-06-15T12:00:00Z');
+const MB = 2 ** 20;
+const Q = { type: 'quarantine', reversible: true };
+const NPM = { type: 'native-clean', reversible: false, command: ['npm', 'cache', 'clean', '--force'] };
+const DOCKER = { type: 'native-clean', reversible: false, command: ['docker', 'image', 'prune', '-a', '-f'] };
+
+const F = (id, tier, actions, extra) => ({
+  id, skill: 'disk-cleanup', kind: 'cache', category: 'cache', title: `title-${id}`, paths: [`/x/${id}`], sizeBytes: 100 * MB, tier, reasons: [], actions, ...extra,
+});
+
+const FINDINGS = [
+  F('temp1', 'safe', [Q]),
+  F('npmc', 'safe', [NPM], { title: 'npm cache' }),
+  F('bin1', 'safe', [{ type: 'empty-bin', reversible: false }], { title: 'Recycle Bin' }),
+  F('perm1', 'safe', [{ type: 'delete-permanent', reversible: false }]),
+  F('old1', 'check', [Q]),
+  F('dock', 'check', [DOCKER], { title: 'Old Docker images' }),
+  F('mine1', 'yours', [Q]),
+  F('hands', 'handsoff', [], { title: 'hiberfil.sys' }),
+  { id: 'sec1', skill: 'security-scan', kind: 'autostart', category: 'autostart', title: 'odd startup', paths: ['/x/sec1'], sizeBytes: 0, severity: 'suspicious', reasons: [], actions: [{ type: 'disable-autostart', reversible: true }] },
+  { id: 'sec2', skill: 'security-scan', kind: 'process', category: 'process', title: 'odd proc', paths: ['/x/sec2'], sizeBytes: 0, severity: 'suspicious', reasons: [], actions: [{ type: 'stop-process', reversible: false }] },
+];
+
+function setup(t, findings = FINDINGS, now = NOW) {
+  const env = { PC_CARE_HOME: tmpHome(t) };
+  const run = startRun({ env, sessionId: 's1', skill: 'disk-cleanup', scope: ['/x'], now });
+  fs.writeFileSync(path.join(runDir(env, run.id), 'findings.json'), JSON.stringify({ findings, needsAdmin: [], partial: false, scannedAt: NOW.toISOString() }));
+  const approve = (selectors) => approvePlan({ env, sessionId: 's1', selectors, now: NOW });
+  return { env, run, approve };
+}
+
+const ids = (plan) => plan.items.map((i) => i.findingId);
+
+test('approve needs an open run', (t) => {
+  const { env } = setup(t);
+  assert.throws(() => approvePlan({ env, sessionId: 'other', selectors: ['temp1'], now: NOW }), /No open pc-care run for this session/);
+});
+
+test('approve rejects unknown ids, handsoff ids and bad selectors', (t) => {
+  const { approve } = setup(t);
+  assert.throws(() => approve(['nope']), /unknown finding id: nope/);
+  assert.throws(() => approve(['hands']), /hands off/);
+  assert.throws(() => approve(['tier:handsoff']), /never acted on/);
+  assert.throws(() => approve(['tier:bogus']), /unknown tier/);
+  assert.throws(() => approve(['severity:bogus']), /unknown severity/);
+  assert.throws(() => approve([]), /at least one/);
+  assert.throws(() => approve(['temp1', '']), /non-empty/);
+  assert.throws(() => approve(['temp1', 'hands']), /hands off/);
+});
+
+test('rejects approval when the run has no findings yet', (t) => {
+  const env = { PC_CARE_HOME: tmpHome(t) };
+  startRun({ env, sessionId: 's1', skill: 'disk-cleanup', scope: ['/x'], now: NOW });
+  assert.throws(() => approvePlan({ env, sessionId: 's1', selectors: ['x'], now: NOW }), /scan first/);
+});
+
+test('plan items carry the finding data and are written to plan.json', (t) => {
+  const { env, run, approve } = setup(t);
+  const plan = approve(['temp1']);
+  assert.deepEqual(plan.items, [{ findingId: 'temp1', title: 'title-temp1', action: Q, paths: ['/x/temp1'], sizeBytes: 100 * MB, individuallyPicked: true }]);
+  assert.equal(plan.runId, run.id);
+  assert.equal(plan.approvedAt, NOW.toISOString());
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(runDir(env, run.id), 'plan.json'), 'utf8')), plan);
+  assert.deepEqual(loadPlan({ env, sessionId: 's1', now: NOW }), plan);
+});
+
+test('tier:safe takes the irreversible cache cleaners but never the Recycle Bin', (t) => {
+  const { approve } = setup(t);
+  const plan = approve(['tier:safe']);
+  assert.deepEqual(ids(plan).sort(), ['npmc', 'perm1', 'temp1']);
+  assert.ok(plan.items.every((i) => i.individuallyPicked === false));
+});
+
+test('empty-bin needs its own id, even next to tier:safe', (t) => {
+  const { approve } = setup(t);
+  assert.deepEqual(ids(approve(['tier:safe', 'bin1'])).sort(), ['bin1', 'npmc', 'perm1', 'temp1']);
+  assert.deepEqual(ids(approve(['bin1'])), ['bin1']);
+});
+
+test('tier:check leaves an irreversible docker prune out; only its id includes it', (t) => {
+  const { approve } = setup(t);
+  assert.deepEqual(ids(approve(['tier:check'])), ['old1']);
+  assert.deepEqual(ids(approve(['dock'])), ['dock']);
+  assert.deepEqual(ids(approve(['tier:check', 'dock'])).sort(), ['dock', 'old1']);
+});
+
+test('a selector that yields nothing is an error that names what was left out', (t) => {
+  const { approve } = setup(t, [F('dock', 'check', [DOCKER])]);
+  assert.throws(() => approve(['tier:check']), /Nothing to approve; left out: dock \(irreversible/);
+});
+
+test('severity selectors take reversible security actions only', (t) => {
+  const { approve } = setup(t);
+  assert.deepEqual(ids(approve(['severity:suspicious'])), ['sec1']);
+  assert.deepEqual(ids(approve(['sec2'])), ['sec2']);
+});
+
+test('a roll-up expands to its members; members are not individually picked', (t) => {
+  const members = [F('a', 'safe', [Q]), F('b', 'safe', [Q])].map((m) => ({ ...m, sizeBytes: MB }));
+  const rollup = { ...F('roll1', 'safe', [Q, Q]), kind: 'rollup', members: ['a', 'b'], paths: ['/x/a', '/x/b'] };
+  const { approve } = setup(t, [rollup, ...members]);
+  const plan = approve(['roll1']);
+  assert.deepEqual(ids(plan), ['a', 'b']);
+  assert.ok(plan.items.every((i) => i.individuallyPicked === false));
+  assert.deepEqual(ids(approve(['tier:safe'])), ['a', 'b']); // roll-up and members are the same items
+  assert.deepEqual(approve(['a', 'roll1']).items.map((i) => i.individuallyPicked), [true, false]);
+});
+
+test('a roll-up whose members are missing from the findings is refused', (t) => {
+  const rollup = { ...F('roll1', 'safe', [Q]), kind: 'rollup', members: ['gone1'] };
+  const { approve } = setup(t, [rollup]);
+  assert.throws(() => approve(['roll1']), /roll-up roll1 lists member gone1/);
+});
+
+test('summarizePlan groups reversible and irreversible items and totals them', () => {
+  const plan = {
+    runId: 'r',
+    approvedAt: NOW.toISOString(),
+    items: [
+      { findingId: 'a', title: 'Old installers', action: Q, paths: [], sizeBytes: 3 * 2 ** 30, individuallyPicked: false },
+      { findingId: 'b', title: 'npm cache', action: NPM, paths: [], sizeBytes: 340 * MB, individuallyPicked: false },
+    ],
+  };
+  assert.equal(summarizePlan(plan), [
+    'Reversible',
+    '  quarantine 3.0 GB Old installers',
+    'Irreversible',
+    '  native-clean 340.0 MB npm cache',
+    'Total: 3.3 GB in 2 items',
+  ].join('\n'));
+  assert.equal(summarizePlan({ items: [] }), 'Plan is empty');
+  assert.match(summarizePlan({ items: [plan.items[0]] }), /^Reversible\n {2}quarantine.*\nTotal: 3\.0 GB in 1 item$/);
+});
+
+function capture(env) {
+  const out = [];
+  const err = [];
+  return { out, err, io: { stdin: null, stdout: { write: (s) => out.push(String(s)) }, stderr: { write: (s) => err.push(String(s)) }, env } };
+}
+
+test('CLI: plan approve prints the summary and what was left out; plan show repeats it', async (t) => {
+  const { env } = setup(t, FINDINGS, new Date());
+  const c = capture(env);
+  const code = await main(['plan', 'approve', '--session', 's1', 'tier:check'], c.io);
+  assert.equal(code, 0, c.err.join(''));
+  const text = c.out.join('');
+  assert.match(text, /^Reversible\n {2}quarantine 100\.0 MB title-old1\nTotal: 100\.0 MB in 1 item\n/);
+  assert.match(text, /Left out: Old Docker images \[dock\] \(irreversible/);
+  const s = capture(env);
+  assert.equal(await main(['plan', 'show', '--session', 's1'], s.io), 0);
+  assert.match(s.out.join(''), /title-old1/);
+});
+
+test('CLI: plan errors exit 1 with a message', async (t) => {
+  const { env } = setup(t, FINDINGS, new Date());
+  for (const argv of [
+    ['plan', 'approve', '--session', 'nosession', 'temp1'],
+    ['plan', 'approve', '--session', 's1', 'nope'],
+    ['plan', 'approve', '--session', 's1'],
+    ['plan', 'show', '--session', 's1'], // nothing approved yet
+    ['plan', 'show'],
+    ['plan', 'bogus', '--session', 's1'],
+  ]) {
+    const c = capture(env);
+    assert.equal(await main(argv, c.io), 1, argv.join(' '));
+    assert.match(c.err.join(''), /^pc-care plan: /);
+  }
+  const c = capture(env);
+  await main(['plan', 'approve', '--session', 'nosession', 'temp1'], c.io);
+  assert.match(c.err.join(''), /No open pc-care run for this session/);
+});
+
+test('the dispatcher lists plan and act in its usage', async () => {
+  const c = capture({});
+  assert.equal(await main([], c.io), 2);
+  assert.match(c.err.join(''), /plan approve\|show/);
+  assert.match(c.err.join(''), /\n {2}act /);
+});

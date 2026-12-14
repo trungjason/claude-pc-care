@@ -9,6 +9,8 @@ Commands:
   run start|end|status    Open, close or inspect a session's run
   quarantine list|purge   Show quarantined batches, or permanently empty them
   restore <run-id> [ids]  Put quarantined items back
+  plan approve|show       Approve findings into the run's plan, or show it
+  act                     Run the approved plan
   --version               Print the pc-care version
 `;
 
@@ -17,6 +19,8 @@ const COMMANDS = {
   run: require('../lib/cli/run'),
   quarantine: require('../lib/cli/quarantine'),
   restore: require('../lib/cli/restore'),
+  plan: require('../lib/cli/plan'),
+  act: require('../lib/cli/act'),
 };
 
 function version() {

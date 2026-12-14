@@ -1,0 +1,412 @@
+'use strict';
+// The act engine: file actions against real temp dirs, tools through fakeExec.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { startRun, runDir } = require('../lib/runs');
+const { approvePlan } = require('../lib/plan');
+const { act } = require('../lib/act');
+const { paths } = require('../lib/home');
+const exec = require('../lib/exec');
+const { execute: emptyBin } = require('../lib/actions/empty-bin');
+const { main } = require('../bin/pc-care');
+const { tmpHome } = require('./helpers/tmp');
+const { fakeExec } = require('./helpers/fake-exec');
+
+const NOW = new Date('2026-06-15T12:00:00Z');
+const Q = { type: 'quarantine', reversible: true };
+const DEL = { type: 'delete-permanent', reversible: false };
+const NPM = { type: 'native-clean', reversible: false, command: ['npm', 'cache', 'clean', '--force'] };
+const BIN = { type: 'empty-bin', reversible: false };
+const PS_KEY = 'powershell.exe -NoProfile -NonInteractive -Command -';
+
+// `work` stands in for a volume root (ctx.volumeRoot keeps the quarantine inside it); scope is work/scope.
+function setup(t, { scope, extraCtx, now = NOW } = {}) {
+  const env = { PC_CARE_HOME: tmpHome(t) };
+  const work = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-a-')));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const dir = path.join(work, 'scope');
+  fs.mkdirSync(dir);
+  const home = path.join(work, 'h', 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const ctx = { env, platform: process.platform, home, now, fs, volumeRoot: work, ...extraCtx };
+  const run = startRun({ env, sessionId: 's1', skill: 'disk-cleanup', scope: scope ? scope(work) : [dir], now });
+  const finding = (id, paths_, actions, extra) => ({
+    id, skill: 'disk-cleanup', kind: 'cache', category: 'cache', title: `title-${id}`, paths: paths_, sizeBytes: 10, tier: 'safe', reasons: [], actions, ...extra,
+  });
+  const approve = (findings, selectors) => {
+    fs.writeFileSync(path.join(runDir(env, run.id), 'findings.json'), JSON.stringify({ findings }));
+    return approvePlan({ env, sessionId: 's1', selectors: selectors || findings.map((f) => f.id), now });
+  };
+  const go = () => act({ env, sessionId: 's1', ctx });
+  const lines = (file) => fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const planFile = path.join(runDir(env, run.id), 'plan.json');
+  return { env, work, dir, home, ctx, run, finding, approve, go, lines, planFile };
+}
+
+const write = (p, text = 'x') => {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, text);
+  return p;
+};
+
+test('quarantine: moves the item, holds its bytes, frees nothing, logs it', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a', 'one.bin'), 'x'.repeat(1000));
+  const b = write(path.join(s.dir, 'b.txt'), 'y'.repeat(234));
+  s.approve([s.finding('fa', [path.dirname(a)], [Q]), s.finding('fb', [b], [Q])]);
+  const r = await s.go();
+  assert.deepEqual(r, { freedBytes: 0, heldBytes: 1234, done: ['fa', 'fb'], skipped: [] });
+  assert.equal(fs.existsSync(a), false);
+  assert.equal(fs.existsSync(b), false);
+  assert.ok(fs.existsSync(path.join(s.work, '.pc-care-quarantine', s.run.id, 'fa')));
+  for (const file of [path.join(runDir(s.env, s.run.id), 'actions.jsonl'), path.join(paths(s.env).root, 'log.jsonl')]) {
+    const l = s.lines(file);
+    assert.equal(l.length, 2);
+    assert.deepEqual({ ...l[0], at: undefined }, { at: undefined, runId: s.run.id, findingId: 'fa', action: 'quarantine', outcome: 'done', freedBytes: 0, heldBytes: 1000 });
+    assert.ok(Number.isFinite(Date.parse(l[0].at)));
+  }
+});
+
+test('an item deleted after approval is skipped as gone; the others still run', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const b = write(path.join(s.dir, 'b.txt'));
+  const c = write(path.join(s.dir, 'c.txt'));
+  s.approve([s.finding('fa', [a], [Q]), s.finding('fb', [b], [Q]), s.finding('fc', [c], [Q])]);
+  fs.rmSync(b);
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fa', 'fc']);
+  assert.deepEqual(r.skipped, [{ id: 'fb', reason: 'gone' }]);
+  const l = s.lines(path.join(runDir(s.env, s.run.id), 'actions.jsonl'));
+  assert.deepEqual(l.filter((x) => x.outcome === 'skipped').map((x) => [x.findingId, x.reason]), [['fb', 'gone']]);
+});
+
+test('an item replaced by a link to a folder outside scope is skipped and left alone', async (t) => {
+  const s = setup(t);
+  const outside = path.join(s.work, 'outside');
+  write(path.join(outside, 'precious.txt'));
+  const victim = write(path.join(s.dir, 'victim', 'f.txt'));
+  const dirPath = path.dirname(victim);
+  s.approve([s.finding('fv', [dirPath], [Q])]);
+  fs.rmSync(dirPath, { recursive: true });
+  fs.symlinkSync(outside, dirPath, 'junction');
+  const r = await s.go();
+  assert.deepEqual(r.skipped, [{ id: 'fv', reason: 'link-outside-scope' }]);
+  assert.deepEqual(r.done, []);
+  assert.ok(fs.existsSync(path.join(outside, 'precious.txt')));
+  assert.ok(fs.lstatSync(dirPath).isSymbolicLink());
+});
+
+test('a link whose target is inside scope is still moved as a link', async (t) => {
+  const s = setup(t);
+  const real = path.join(s.dir, 'real');
+  write(path.join(real, 'f.txt'));
+  const link = path.join(s.dir, 'link');
+  fs.symlinkSync(real, link, 'junction');
+  s.approve([s.finding('fl', [link], [Q])]);
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fl']);
+  assert.ok(fs.existsSync(path.join(real, 'f.txt')));
+  assert.equal(fs.existsSync(link), false);
+});
+
+test('protected paths are refused at act time, whatever the plan says', async (t) => {
+  const s = setup(t);
+  const inQuarantine = write(path.join(s.dir, '.pc-care-quarantine', 'x.txt'));
+  const ok = write(path.join(s.dir, 'ok.txt'));
+  s.approve([s.finding('fq', [inQuarantine], [Q]), s.finding('fok', [ok], [Q])]);
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fok']);
+  assert.equal(r.skipped.length, 1);
+  assert.match(r.skipped[0].reason, /^protected: /);
+  assert.ok(fs.existsSync(inQuarantine));
+});
+
+test('a personal folder is refused unless the item was picked individually', async (t) => {
+  const s = setup(t, { scope: (work) => [work] });
+  const docs = write(path.join(s.home, 'Documents', 'report.docx'));
+  const f = s.finding('fd', [docs], [Q], { tier: 'check' });
+  s.approve([f], ['tier:check']);
+  const r1 = await s.go();
+  assert.match(r1.skipped[0].reason, /^protected: personal folder/);
+  assert.ok(fs.existsSync(docs));
+  s.approve([f], ['fd']);
+  const r2 = await s.go();
+  assert.deepEqual(r2.done, ['fd']);
+  assert.equal(fs.existsSync(docs), false);
+});
+
+test('a plan item that does not match its finding is refused (hand-edited plan)', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const other = write(path.join(s.dir, 'other.txt'));
+  const ex = fakeExec({});
+  s.ctx.exec = ex;
+  const plan = s.approve([s.finding('fa', [a], [Q]), s.finding('fn', [], [NPM]), s.finding('fx', [a], [Q])]);
+  plan.items[0].paths = [other]; // a path the finding never listed
+  plan.items[1].action = { ...NPM, command: ['rm', '-rf', '/'] };
+  plan.items[2].findingId = 'zzz'; // not in findings.json
+  fs.writeFileSync(s.planFile, JSON.stringify(plan));
+  const r = await s.go();
+  assert.deepEqual(r.skipped.map((x) => x.reason), ['plan-mismatch', 'plan-mismatch', 'plan-mismatch']);
+  assert.ok(fs.existsSync(a) && fs.existsSync(other));
+  assert.equal(ex.calls.length, 0);
+});
+
+test('an action type with no module is skipped as unsupported-action', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  s.approve([s.finding('fu', [a], [{ type: 'uninstall', reversible: false }]), s.finding('fa', [a], [Q])], ['fu', 'fa']);
+  const r = await s.go();
+  assert.deepEqual(r.skipped, [{ id: 'fu', reason: 'unsupported-action' }]);
+  assert.deepEqual(r.done, ['fa']);
+});
+
+test('a second act on an executed plan refuses', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  s.approve([s.finding('fa', [a], [Q])]);
+  await s.go();
+  assert.ok(JSON.parse(fs.readFileSync(s.planFile, 'utf8')).executedAt);
+  await assert.rejects(s.go(), /already executed/);
+  s.approve([s.finding('fb', [write(path.join(s.dir, 'b.txt'))], [Q])]); // a fresh approval opens a new plan
+  assert.deepEqual((await s.go()).done, ['fb']);
+});
+
+test('act needs an open run and an approved plan', async (t) => {
+  const s = setup(t);
+  await assert.rejects(act({ env: s.env, sessionId: 'nobody', ctx: s.ctx }), /No open pc-care run for this session/);
+  await assert.rejects(s.go(), /No approved plan/);
+});
+
+test('act on a run past its 12 hour lifetime refuses', async (t) => {
+  const s = setup(t);
+  s.approve([s.finding('fa', [write(path.join(s.dir, 'a.txt'))], [Q])]);
+  await assert.rejects(act({ env: s.env, sessionId: 's1', ctx: { ...s.ctx, now: new Date(NOW.getTime() + 13 * 3600 * 1000) } }), /No open pc-care run/);
+});
+
+test('a file held open on win32 skips that item, the others complete', { skip: process.platform !== 'win32' }, async (t) => {
+  const s = setup(t);
+  const held = write(path.join(s.dir, 'busy', 'f.txt'));
+  const free = write(path.join(s.dir, 'free.txt'));
+  s.approve([s.finding('fb', [path.dirname(held)], [Q]), s.finding('ff', [free], [Q])]);
+  const fd = fs.openSync(held, 'r+');
+  try {
+    const r = await s.go();
+    assert.deepEqual(r.done, ['ff']);
+    assert.equal(r.skipped.length, 1);
+    assert.ok(['in-use', 'no-permission'].includes(r.skipped[0].reason), r.skipped[0].reason);
+    assert.ok(fs.existsSync(held));
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+test('no writable quarantine on the volume: skipped as no-quarantine, never deleted', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const noMkdir = Object.create(fs);
+  noMkdir.mkdirSync = (p, ...rest) => {
+    if (/quarantine/i.test(String(p))) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return fs.mkdirSync(p, ...rest);
+  };
+  s.ctx.fs = noMkdir;
+  s.approve([s.finding('fa', [a], [Q])]);
+  const r = await s.go();
+  assert.deepEqual(r.skipped, [{ id: 'fa', reason: 'no-quarantine' }]);
+  assert.ok(fs.existsSync(a));
+});
+
+test('an item with several paths: the paths that are gone are noted, the rest are moved', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const b = write(path.join(s.dir, 'b.txt'));
+  s.approve([s.finding('fm', [a, b], [Q])]);
+  fs.rmSync(b);
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fm']);
+  const l = s.lines(path.join(runDir(s.env, s.run.id), 'actions.jsonl'));
+  assert.equal(l[0].note, '1 of 2 paths not touched (gone)');
+  assert.equal(fs.existsSync(a), false);
+});
+
+test('delete-permanent removes a tree, never follows a link inside it, and reports the bytes freed', async (t) => {
+  const s = setup(t);
+  const outside = write(path.join(s.work, 'outside', 'keep.txt'), 'keep');
+  const tree = path.join(s.dir, 'tree');
+  write(path.join(tree, 'a.bin'), 'x'.repeat(500));
+  write(path.join(tree, 'sub', 'b.bin'), 'y'.repeat(300));
+  fs.symlinkSync(path.dirname(outside), path.join(tree, 'lnk'), 'junction');
+  s.approve([s.finding('fd', [tree], [DEL])]);
+  const noStat = Object.create(fs);
+  noStat.statfsSync = undefined; // no measurement: the actions' own numbers are used
+  s.ctx.fs = noStat;
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fd']);
+  assert.equal(fs.existsSync(tree), false);
+  assert.ok(fs.existsSync(outside));
+  assert.equal(r.freedBytes >= 800, true);
+  assert.equal(r.heldBytes, 0);
+});
+
+test('freed bytes: the measured free-space gain when positive, else the reported bytes', async (t) => {
+  const make = (t2, deltas) => {
+    const s = setup(t2);
+    const f = write(path.join(s.dir, 'f.bin'), 'z'.repeat(1000));
+    s.approve([s.finding('ff', [f], [DEL])]);
+    const seq = [...deltas];
+    const stub = Object.create(fs);
+    stub.statfsSync = () => {
+      const v = seq.shift();
+      if (v instanceof Error) throw v;
+      return { bsize: 1, bavail: v };
+    };
+    s.ctx.fs = stub;
+    return s;
+  };
+  const gain = make(t, [1_000_000, 1_004_000]);
+  assert.equal((await gain.go()).freedBytes, 4000);
+  const loss = make(t, [1_000_000, 999_000]);
+  assert.equal((await loss.go()).freedBytes, 1000);
+  const broken = make(t, [new Error('no statfs'), new Error('no statfs')]);
+  assert.equal((await broken.go()).freedBytes, 1000);
+});
+
+test('a quarantine-only act never claims a measured gain', async (t) => {
+  const s = setup(t);
+  s.approve([s.finding('fa', [write(path.join(s.dir, 'a.txt'))], [Q])]);
+  const seq = [1_000_000, 1_500_000];
+  const stub = Object.create(fs);
+  stub.statfsSync = () => ({ bsize: 1, bavail: seq.shift() });
+  s.ctx.fs = stub;
+  assert.equal((await s.go()).freedBytes, 0);
+});
+
+test('native-clean runs the finding command through exec; failures skip with a reason', async (t) => {
+  const s = setup(t);
+  const ex = fakeExec({
+    'npm cache clean --force': { code: 0 },
+    'pip cache purge': { code: 1, stderr: 'boom' },
+    'dotnet nuget locals all --clear': { code: 0, timedOut: true },
+    'brew cleanup': { code: -1, error: 'ENOENT', stderr: 'spawn brew ENOENT' },
+  });
+  s.ctx.exec = ex;
+  const nc = (command) => ({ type: 'native-clean', reversible: false, command });
+  s.approve([
+    s.finding('f1', [], [NPM], { sizeBytes: 340 }),
+    s.finding('f2', [], [nc(['pip', 'cache', 'purge'])]),
+    s.finding('f3', [], [nc(['dotnet', 'nuget', 'locals', 'all', '--clear'])]),
+    s.finding('f4', [], [nc(['brew', 'cleanup'])]),
+  ], ['tier:safe']);
+  const noStat = Object.create(fs);
+  noStat.statfsSync = undefined;
+  s.ctx.fs = noStat;
+  const r = await s.go();
+  assert.deepEqual(r.done, ['f1']);
+  assert.equal(r.freedBytes, 340);
+  assert.deepEqual(r.skipped, [{ id: 'f2', reason: 'e_native_failed' }, { id: 'f3', reason: 'timeout' }, { id: 'f4', reason: 'e_tool_missing' }]);
+  assert.deepEqual(ex.calls.map((c) => c.key), ['npm cache clean --force', 'pip cache purge', 'dotnet nuget locals all --clear', 'brew cleanup']);
+});
+
+test('native-clean with a path that no longer exists is skipped as gone', async (t) => {
+  const s = setup(t);
+  const ex = fakeExec({});
+  s.ctx.exec = ex;
+  s.approve([s.finding('f1', [path.join(s.dir, 'npm-cache')], [NPM])]);
+  const r = await s.go();
+  assert.deepEqual(r.skipped, [{ id: 'f1', reason: 'gone' }]);
+  assert.equal(ex.calls.length, 0);
+});
+
+test('empty-bin: win32 asks PowerShell to clear the bin (explicit id only)', { skip: process.platform !== 'win32' }, async (t) => {
+  const s = setup(t);
+  const ex = fakeExec({ [PS_KEY]: { code: 0 } });
+  s.ctx.exec = ex;
+  s.approve([s.finding('fb', [], [BIN], { sizeBytes: 5000 })], ['fb']);
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fb']);
+  assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -Force -ErrorAction SilentlyContinue');
+});
+
+test('empty-bin: a failing PowerShell call is a skip', { skip: process.platform !== 'win32' }, async (t) => {
+  const s = setup(t);
+  s.ctx.exec = fakeExec({ [PS_KEY]: { code: 1, stderr: 'no' } });
+  s.approve([s.finding('fb', [], [BIN])], ['fb']);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'fb', reason: 'e_native_failed' }]);
+});
+
+test('empty-bin on darwin clears ~/.Trash and on linux the Trash files and info folders', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-bin-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  write(path.join(home, '.Trash', 'a.txt'), 'x'.repeat(10));
+  write(path.join(home, '.Trash', 'dir', 'b.txt'), 'y'.repeat(20));
+  const mac = await emptyBin({ sizeBytes: 0 }, { platform: 'darwin', home });
+  assert.equal(mac.freedBytes, 30);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.Trash')), []);
+
+  write(path.join(home, '.local', 'share', 'Trash', 'files', 'f.txt'), 'x'.repeat(5));
+  write(path.join(home, '.local', 'share', 'Trash', 'info', 'f.txt.trashinfo'), 'y'.repeat(7));
+  const lin = await emptyBin({ sizeBytes: 0 }, { platform: 'linux', home });
+  assert.equal(lin.freedBytes, 12);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.local', 'share', 'Trash', 'files')), []);
+  assert.ok(fs.existsSync(path.join(home, '.local', 'share', 'Trash', 'info')));
+
+  const none = await emptyBin({ sizeBytes: 0 }, { platform: 'linux', home: path.join(home, 'nope') }); // no trash at all
+  assert.equal(none.freedBytes, 0);
+});
+
+test('CLI act prints the summary; a missing plan exits 1', async (t) => {
+  const s = setup(t, { now: new Date() });
+  const out = [];
+  const err = [];
+  const io = { stdin: null, stdout: { write: (x) => out.push(String(x)) }, stderr: { write: (x) => err.push(String(x)) }, env: s.env };
+  assert.equal(await main(['act', '--session', 's1'], io), 1);
+  assert.match(err.join(''), /^pc-care act: No approved plan/);
+  assert.equal(await main(['act'], io), 1);
+  const a = write(path.join(s.dir, 'a.txt'), 'x'.repeat(2048));
+  const missing = path.join(s.dir, 'never.txt');
+  s.approve([s.finding('fa', [a], [Q]), s.finding('fm', [missing], [Q])]);
+  fs.rmSync(a, { force: true }); // nothing to move for either: both are skipped as gone
+  out.length = 0;
+  assert.equal(await main(['act', '--session', 's1'], io), 0);
+  assert.equal(out.join(''), 'Freed now: 0 B · Held in quarantine: 0 B\nSkipped (2):\n   fa: gone\n   fm: gone\n');
+});
+
+// ---- lib/exec.js and the fake ----
+
+test('run: a non-zero exit is a result, not an error', async () => {
+  const r = await exec.run(process.execPath, ['-e', 'process.stdout.write("out");process.stderr.write("err");process.exit(3)']);
+  assert.deepEqual(r, { code: 3, stdout: 'out', stderr: 'err', timedOut: false });
+});
+
+test('run: input goes to stdin; a missing program is a result with an error code', async () => {
+  const r = await exec.run(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], { input: 'hello' });
+  assert.equal(r.stdout, 'hello');
+  const m = await exec.run('pc-care-no-such-program-xyz', []);
+  assert.equal(m.code, -1);
+  assert.equal(m.error, 'ENOENT');
+});
+
+test('run: a child that outlives its timeout is killed', async () => {
+  const t0 = Date.now();
+  const r = await exec.run(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { timeoutMs: 300 });
+  assert.equal(r.timedOut, true);
+  assert.ok(Date.now() - t0 < 10000);
+});
+
+test('ps runs a script from stdin', { skip: process.platform !== 'win32' }, async () => {
+  const r = await exec.ps('Write-Output (1+2)', { timeoutMs: 30000 });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout.trim(), '3');
+});
+
+test('fakeExec: matches by command line or function, throws on an unknown call', async () => {
+  const ex = fakeExec({ 'git status': { stdout: 'ok' }, 'echo hi': (cmd, args) => ({ stdout: args.join('+') }) });
+  assert.deepEqual(await ex.run('git', ['status']), { code: 0, stdout: 'ok', stderr: '', timedOut: false });
+  assert.equal((await ex.run('echo', ['hi'])).stdout, 'hi');
+  await assert.rejects(ex.run('rm', ['-rf', '/']), /unexpected call: rm -rf \//);
+  assert.equal(ex.calls.length, 3);
+});
