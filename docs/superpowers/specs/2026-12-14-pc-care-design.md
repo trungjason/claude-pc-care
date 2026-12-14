@@ -1,7 +1,7 @@
 # pc-care: disk cleanup and security scan skills for Claude Code
 
 Date: 2026-12-14
-Status: draft, awaiting final approval
+Status: approved 2026-12-14
 Repo: `github.com/trungjason/claude-pc-care` (public, MIT).
 
 ## 1. Intent and why
