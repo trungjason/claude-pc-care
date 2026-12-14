@@ -165,10 +165,12 @@ skipped and listed in the report under "Needs admin", each with what it would ad
 relaunch Claude Code elevated and rerun. The plugin never elevates itself.
 
 ### 6.5 Invocation *(designer's call)*
-Installed as a Claude Code plugin only (no npm package). A `SessionStart` hook writes the session
-id and `PC_CARE` (the full `node "<plugin root>/bin/pc-care.js"` command) into `CLAUDE_ENV_FILE`,
-so the skills call `$PC_CARE run start …` and the CLI knows the session. The guard recognises
-the CLI by its resolved script path, not by the word `pc-care`.
+Installed as a Claude Code plugin only (no npm package). The skills call
+`node "${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js" <cmd> --session ${CLAUDE_SESSION_ID} …`; Claude Code
+substitutes both variables in plugin skill text, and the same form in `allowed-tools` pre-approves
+the read-only subcommands. *(Revised while planning: `CLAUDE_ENV_FILE` variables whose value holds
+a path do not reach PowerShell commands on Windows.)* The guard recognises the CLI by its resolved
+script path, not by the word `pc-care`.
 
 ## 7. `disk-cleanup` skill
 
