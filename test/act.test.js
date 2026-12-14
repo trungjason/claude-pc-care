@@ -9,6 +9,8 @@ const { startRun, runDir } = require('../lib/runs');
 const { approvePlan } = require('../lib/plan');
 const { act } = require('../lib/act');
 const { paths } = require('../lib/home');
+const { volumeRootOf } = require('../lib/volume');
+const { renderActSummary } = require('../lib/report');
 const exec = require('../lib/exec');
 const { execute: emptyBin } = require('../lib/actions/empty-bin');
 const { main } = require('../bin/pc-care');
@@ -228,9 +230,85 @@ test('an item with several paths: the paths that are gone are noted, the rest ar
   fs.rmSync(b);
   const r = await s.go();
   assert.deepEqual(r.done, ['fm']);
+  assert.deepEqual(r.skipped, [{ id: 'fm', reason: `partial: ${b}: gone` }]);
   const l = s.lines(path.join(runDir(s.env, s.run.id), 'actions.jsonl'));
   assert.equal(l[0].note, '1 of 2 paths not touched (gone)');
   assert.equal(fs.existsSync(a), false);
+});
+
+test('a refused or failed path is reported next to its item, not hidden behind the success', async (t) => {
+  const s = setup(t);
+  const good = write(path.join(s.dir, 'good.txt'));
+  const prot = write(path.join(s.dir, '.pc-care-quarantine', 'prot.txt'));
+  const busy = write(path.join(s.dir, 'busy.txt'));
+  const fine = write(path.join(s.dir, 'fine.txt'));
+  const busyFs = Object.create(fs);
+  busyFs.renameSync = (from, to) => {
+    if (from === busy) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return fs.renameSync(from, to);
+  };
+  s.ctx.fs = busyFs;
+  s.approve([s.finding('fp', [good, prot], [Q]), s.finding('fb', [busy, fine], [Q])]);
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fp', 'fb']);
+  assert.equal(r.skipped.length, 2);
+  assert.match(r.skipped[0].reason, new RegExp(`^partial: .*prot\\.txt: protected: `));
+  assert.deepEqual(r.skipped[1], { id: 'fb', reason: `partial: ${busy}: in-use` });
+  const text = renderActSummary(r);
+  assert.match(text, /Skipped \(2\):/);
+  assert.match(text, /fp: partial: .*prot\.txt/);
+  assert.match(text, /fb: partial: .*busy\.txt: in-use/);
+  assert.ok(fs.existsSync(prot) && fs.existsSync(busy));
+  assert.equal(fs.existsSync(good) || fs.existsSync(fine), false);
+  const l = s.lines(path.join(runDir(s.env, s.run.id), 'actions.jsonl'));
+  assert.deepEqual(l.map((x) => x.outcome), ['done', 'skipped', 'done', 'skipped']);
+});
+
+test('an item with no successful path is skipped only, never done', async (t) => {
+  const s = setup(t);
+  const busy = write(path.join(s.dir, 'busy.txt'));
+  const busyFs = Object.create(fs);
+  busyFs.renameSync = (from, to) => {
+    if (from === busy) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return fs.renameSync(from, to);
+  };
+  s.ctx.fs = busyFs;
+  s.approve([s.finding('fb', [busy], [Q])]);
+  const r = await s.go();
+  assert.deepEqual(r, { freedBytes: 0, heldBytes: 0, done: [], skipped: [{ id: 'fb', reason: 'in-use' }] });
+});
+
+test('act replays the selector: a hand-edited plan cannot switch action, gating or individuallyPicked', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const b = write(path.join(s.dir, 'b.txt'));
+  const c = write(path.join(s.dir, 'c.txt'));
+  const alt = s.finding('fa', [a], [Q, DEL], { tier: 'check' });
+  const irr = s.finding('fi', [b], [DEL], { tier: 'check' });
+  const plan = s.approve([alt, irr, s.finding('fc', [c], [Q], { tier: 'check' })], ['fa', 'tier:check']);
+  assert.deepEqual(plan.items.map((i) => i.findingId), ['fa', 'fc']); // fi (irreversible, tier) was left out
+  plan.items[0].action = DEL; // switched to the later, irreversible action
+  plan.items[1].individuallyPicked = true; // flipped
+  plan.items.push({ findingId: 'fi', title: 'x', action: DEL, paths: [b], sizeBytes: 1, individuallyPicked: false, selector: 'tier:check' }); // hand-added
+  fs.writeFileSync(s.planFile, JSON.stringify(plan));
+  const r = await s.go();
+  assert.deepEqual(r.done, []);
+  assert.deepEqual(r.skipped.map((x) => x.reason), ['plan-mismatch', 'plan-mismatch', 'plan-mismatch']);
+  assert.ok(fs.existsSync(a) && fs.existsSync(b) && fs.existsSync(c));
+});
+
+test('the alternate action picked with <id>@<type> is the one act runs', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'), 'x'.repeat(100));
+  s.approve([s.finding('fa', [a], [Q, DEL])], ['fa@delete-permanent']);
+  const noStat = Object.create(fs);
+  noStat.statfsSync = undefined;
+  s.ctx.fs = noStat;
+  const r = await s.go();
+  assert.deepEqual(r.done, ['fa']);
+  assert.equal(r.freedBytes, 100);
+  assert.equal(fs.existsSync(a), false);
+  assert.equal(fs.existsSync(path.join(s.work, '.pc-care-quarantine', s.run.id)), false); // deleted, not quarantined
 });
 
 test('delete-permanent removes a tree, never follows a link inside it, and reports the bytes freed', async (t) => {
@@ -358,21 +436,24 @@ test('empty-bin on darwin clears ~/.Trash and on linux the Trash files and info 
   assert.equal(none.freedBytes, 0);
 });
 
-test('CLI act prints the summary; a missing plan exits 1', async (t) => {
+test('CLI act prints the summary; a missing plan exits 1; nothing is created at the volume root', async (t) => {
   const s = setup(t, { now: new Date() });
   const out = [];
   const err = [];
   const io = { stdin: null, stdout: { write: (x) => out.push(String(x)) }, stderr: { write: (x) => err.push(String(x)) }, env: s.env };
+  // The CLI builds its own ctx (real volume), so this test must never reach a real quarantine move:
+  // both items point at paths that were never created, and the volume root of the temp dir is compared before and after.
+  const volRoot = path.join(volumeRootOf(os.tmpdir()), '.pc-care-quarantine');
+  const snapshot = () => (fs.existsSync(volRoot) ? fs.readdirSync(volRoot).sort() : null);
+  const before = snapshot();
   assert.equal(await main(['act', '--session', 's1'], io), 1);
   assert.match(err.join(''), /^pc-care act: No approved plan/);
   assert.equal(await main(['act'], io), 1);
-  const a = write(path.join(s.dir, 'a.txt'), 'x'.repeat(2048));
-  const missing = path.join(s.dir, 'never.txt');
-  s.approve([s.finding('fa', [a], [Q]), s.finding('fm', [missing], [Q])]);
-  fs.rmSync(a, { force: true }); // nothing to move for either: both are skipped as gone
+  s.approve([s.finding('fa', [path.join(s.dir, 'never-1.txt')], [Q]), s.finding('fm', [path.join(s.dir, 'never-2.txt')], [Q])]);
   out.length = 0;
   assert.equal(await main(['act', '--session', 's1'], io), 0);
   assert.equal(out.join(''), 'Freed now: 0 B · Held in quarantine: 0 B\nSkipped (2):\n   fa: gone\n   fm: gone\n');
+  assert.deepEqual(snapshot(), before);
 });
 
 // ---- lib/exec.js and the fake ----

@@ -68,7 +68,7 @@ test('rejects approval when the run has no findings yet', (t) => {
 test('plan items carry the finding data and are written to plan.json', (t) => {
   const { env, run, approve } = setup(t);
   const plan = approve(['temp1']);
-  assert.deepEqual(plan.items, [{ findingId: 'temp1', title: 'title-temp1', action: Q, paths: ['/x/temp1'], sizeBytes: 100 * MB, individuallyPicked: true }]);
+  assert.deepEqual(plan.items, [{ findingId: 'temp1', title: 'title-temp1', action: Q, paths: ['/x/temp1'], sizeBytes: 100 * MB, individuallyPicked: true, selector: 'temp1' }]);
   assert.equal(plan.runId, run.id);
   assert.equal(plan.approvedAt, NOW.toISOString());
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(runDir(env, run.id), 'plan.json'), 'utf8')), plan);
@@ -121,6 +121,36 @@ test('a roll-up whose members are missing from the findings is refused', (t) => 
   const rollup = { ...F('roll1', 'safe', [Q]), kind: 'rollup', members: ['gone1'] };
   const { approve } = setup(t, [rollup]);
   assert.throws(() => approve(['roll1']), /roll-up roll1 lists member gone1/);
+});
+
+const DEL = { type: 'delete-permanent', reversible: false };
+
+test('<id>@<type> picks an alternate action; plain id, tier and severity keep the first', (t) => {
+  const { approve } = setup(t, [F('alt1', 'check', [Q, DEL]), F('alt2', 'safe', [Q, DEL]), F('only', 'check', [Q])]);
+  const one = (sels) => approve(sels).items.find((i) => i.findingId === 'alt1');
+  assert.deepEqual([one(['alt1']).action, one(['alt1']).selector], [Q, 'alt1']);
+  const alt = one(['alt1@delete-permanent']);
+  assert.deepEqual([alt.action, alt.selector, alt.individuallyPicked], [DEL, 'alt1@delete-permanent', true]);
+  assert.equal(one(['tier:check', 'alt1@delete-permanent']).action.type, 'delete-permanent'); // the named form wins
+  assert.equal(one(['tier:check']).action.type, 'quarantine');
+  assert.equal(approve(['tier:safe']).items.find((i) => i.findingId === 'alt2').action.type, 'quarantine');
+  assert.equal(approve(['alt1@quarantine']).items[0].action.type, 'quarantine');
+});
+
+test('<id>@<type> errors: unknown type, unknown id, conflicting picks, roll-ups', (t) => {
+  const rollup = { ...F('roll1', 'safe', [Q]), kind: 'rollup', members: ['m1'] };
+  const { approve } = setup(t, [F('alt1', 'check', [Q, DEL]), F('m1', 'safe', [Q]), rollup, F('hands', 'handsoff', [])]);
+  assert.throws(() => approve(['alt1@uninstall']), /no uninstall action/);
+  assert.throws(() => approve(['nope@quarantine']), /unknown finding id/);
+  assert.throws(() => approve(['alt1', 'alt1@delete-permanent']), /conflicting selectors for alt1/);
+  assert.throws(() => approve(['roll1@quarantine']), /cannot take an @action/);
+  assert.throws(() => approve(['hands@quarantine']), /hands off/);
+});
+
+test('severity selectors skip hints and hands-off findings', (t) => {
+  const sec = (id, extra) => ({ id, skill: 'security-scan', kind: 'autostart', category: 'a', title: id, paths: ['/x/' + id], sizeBytes: 0, severity: 'look', reasons: [], actions: [Q], ...extra });
+  const { approve } = setup(t, [sec('ok1'), sec('hint1', { kind: 'suspicious-hint' }), sec('hand1', { tier: 'handsoff' })]);
+  assert.deepEqual(ids(approve(['severity:look'])), ['ok1']);
 });
 
 test('summarizePlan groups reversible and irreversible items and totals them', () => {
