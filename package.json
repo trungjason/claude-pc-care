@@ -1,0 +1,15 @@
+{
+  "name": "claude-pc-care",
+  "version": "0.1.0",
+  "description": "Safe disk cleanup and security scan for Claude Code: tiered cleanup with quarantine and undo, suspicious-software checks, and a guard against risky commands.",
+  "license": "MIT",
+  "bin": {
+    "pc-care": "bin/pc-care.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

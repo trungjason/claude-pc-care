@@ -214,7 +214,7 @@ D:\ scan: 48.2 GB reclaimable
     5.4 GB  Unused program: Foo Studio (last run ~14 months ago, confidence: medium)
 🔴 HANDS OFF
    hiberfil.sys 12 GB → how to turn hibernation off, if you want
-⚠  C:\Users\…\AppData\Roaming\x9svc.exe: unsigned, auto-starts → run security-scan
+⚠  ~\AppData\Roaming\x9svc.exe: unsigned, auto-starts → run security-scan
 ```
 
 ### 7.3 Detection

@@ -1,0 +1,12 @@
+{
+  "name": "pc-care",
+  "owner": { "name": "trungjason" },
+  "description": "Safe disk cleanup and security scan for Claude Code: tiered cleanup with quarantine and undo, suspicious-software checks, and a guard against risky commands.",
+  "plugins": [
+    {
+      "name": "pc-care",
+      "source": "./",
+      "description": "Safe disk cleanup and security scan for Claude Code: tiered cleanup with quarantine and undo, suspicious-software checks, and a guard against risky commands."
+    }
+  ]
+}

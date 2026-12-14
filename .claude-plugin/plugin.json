@@ -1,0 +1,10 @@
+{
+  "name": "pc-care",
+  "version": "0.1.0",
+  "description": "Safe disk cleanup and security scan for Claude Code: tiered cleanup with quarantine and undo, suspicious-software checks, and a guard against risky commands.",
+  "author": { "name": "trungjason" },
+  "homepage": "https://github.com/trungjason/claude-pc-care",
+  "repository": "https://github.com/trungjason/claude-pc-care",
+  "license": "MIT",
+  "keywords": ["disk-cleanup", "security-scan", "quarantine", "undo", "hooks", "pc-care"]
+}
