@@ -1,19 +1,82 @@
 {
   "osDirs": {
-    "win32": ["%SystemRoot%"],
-    "unix": ["/System", "/usr", "/bin", "/sbin", "/etc", "/boot"],
-    "darwin": ["/private/etc"]
+    "win32": [
+      "%SystemRoot%",
+      "C:/Boot",
+      "C:/Recovery",
+      "C:/System Volume Information"
+    ],
+    "unix": [
+      "/System",
+      "/usr",
+      "/bin",
+      "/sbin",
+      "/etc",
+      "/boot",
+      "/lib",
+      "/lib32",
+      "/lib64",
+      "/libx32",
+      "/proc",
+      "/sys",
+      "/dev",
+      "/run",
+      "/var/lib"
+    ],
+    "darwin": [
+      "/private/etc",
+      "/private/var/db",
+      "/var/db"
+    ]
   },
   "library": {
-    "roots": ["/Library", "~/Library"],
-    "allowedSubfolders": ["Caches", "Logs"]
+    "roots": [
+      "/Library",
+      "~/Library"
+    ],
+    "allowedSubfolders": [
+      "Caches",
+      "Logs"
+    ]
   },
-  "programFiles": ["%ProgramFiles%", "%ProgramFiles(x86)%", "%ProgramW6432%", "C:/Program Files", "C:/Program Files (x86)"],
+  "programFiles": [
+    "%ProgramFiles%",
+    "%ProgramFiles(x86)%",
+    "%ProgramW6432%",
+    "C:/Program Files",
+    "C:/Program Files (x86)"
+  ],
   "programFilesNamePrefix": "program files",
   "personal": {
-    "roots": ["~", "~/OneDrive", "%OneDrive%", "%OneDriveConsumer%"],
-    "folders": ["Documents", "Pictures", "Desktop", "Videos", "Music"],
-    "xdg": ["$XDG_DOCUMENTS_DIR", "$XDG_PICTURES_DIR", "$XDG_DESKTOP_DIR", "$XDG_VIDEOS_DIR", "$XDG_MUSIC_DIR"]
+    "roots": [
+      "~",
+      "~/OneDrive",
+      "%OneDrive%",
+      "%OneDriveConsumer%",
+      "%OneDriveCommercial%"
+    ],
+    "folders": [
+      "Documents",
+      "Pictures",
+      "Desktop",
+      "Videos",
+      "Music"
+    ],
+    "xdg": [
+      "$XDG_DOCUMENTS_DIR",
+      "$XDG_PICTURES_DIR",
+      "$XDG_DESKTOP_DIR",
+      "$XDG_VIDEOS_DIR",
+      "$XDG_MUSIC_DIR"
+    ],
+    "homeGlobRoots": [
+      "OneDrive - *"
+    ]
   },
-  "quarantineSegment": ".pc-care-quarantine"
+  "quarantineSegment": ".pc-care-quarantine",
+  "volumeRootFiles": [
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys"
+  ]
 }

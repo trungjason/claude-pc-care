@@ -294,3 +294,106 @@ test('the pattern data files are valid JSON with the expected top-level keys', (
   assert.ok(prot.osDirs && prot.library && prot.programFiles && prot.personal);
   assert.ok(sens.dirs && Array.isArray(sens.fileNames));
 });
+
+// ---- fix round 1 ----
+
+test('C1: ancestors of protected roots are protected (a whole-tree move would carry them along)', () => {
+  assert.equal(prot('linux', '/').protected, true);
+  assert.equal(prot('linux', LIN_HOME).protected, true);
+  assert.equal(prot('linux', '/home').protected, true);
+  assert.equal(prot('win32', 'C:\\').protected, true);
+  assert.equal(prot('win32', 'C:\\Users').protected, true);
+  assert.equal(prot('win32', WIN_HOME).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\OneDrive').protected, true);
+  assert.equal(prot('darwin', '/').protected, true);
+  assert.equal(prot('darwin', MAC_HOME).protected, true);
+  assert.equal(prot('darwin', '/Users').protected, true);
+  // still not protected: siblings and unrelated parents
+  assert.equal(prot('win32', WIN_HOME + '\\AppData').protected, false);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads').protected, false);
+  assert.equal(prot('darwin', MAC_HOME + '/Library/Caches').protected, false);
+  assert.equal(prot('linux', LIN_HOME + '/.cache').protected, false);
+  assert.equal(prot('linux', '/var/tmp').protected, false);
+  // an individual pick never lifts an ancestor of a personal folder or of the data dir
+  const ip = { individuallyPicked: true };
+  assert.equal(prot('win32', WIN_HOME, ip).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\OneDrive', ip).protected, true);
+  assert.equal(prot('linux', '/', ip).protected, true);
+  // ...but the personal folder itself can be picked
+  assert.equal(prot('win32', WIN_HOME + '\\Documents', ip).protected, false);
+});
+
+test('C1: an ancestor of Program Files is protected even for a picked high-confidence leftover', () => {
+  const ip = { individuallyPicked: true, finding: { kind: 'leftover', confidence: 'high' } };
+  assert.equal(prot('win32', 'C:\\', ip).protected, true);
+  assert.equal(prot('win32', 'C:\\Program Files', ip).protected, true);
+  assert.equal(prot('win32', 'C:\\Program Files\\OldApp', ip).protected, false);
+});
+
+test('I1: a link at the end of the path is judged as the entry itself, not its target', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-link-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const docs = path.join(dir, 'Documents');
+  const other = path.join(dir, 'Downloads', 'other');
+  fs.mkdirSync(docs);
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(docs, 'plain'), 'x');
+  try {
+    fs.symlinkSync(other, path.join(docs, 'link'), 'junction');
+  } catch {
+    t.skip('cannot create symlinks here');
+    return;
+  }
+  const o = { platform: process.platform, home: dir, env: {}, scope: [dir] };
+  assert.equal(isProtected(path.join(docs, 'plain'), o).protected, true);
+  assert.equal(isProtected(path.join(docs, 'link'), o).protected, true, 'link inside a protected folder');
+  // a link outside protected places that points INTO one is also refused (target is protected)
+  const into = path.join(dir, 'Downloads', 'into');
+  fs.symlinkSync(docs, into, 'junction');
+  assert.equal(isProtected(into, o).protected, true, 'link whose target is protected');
+  assert.equal(isProtected(into, { ...o, individuallyPicked: true }).protected, false);
+  // a harmless link stays unprotected
+  const ok = path.join(dir, 'Downloads', 'ok');
+  fs.symlinkSync(other, ok, 'junction');
+  assert.equal(isProtected(ok, o).protected, false);
+});
+
+test('I2: missing home defaults to the real home on this platform, else fails safe', () => {
+  const real = os.homedir();
+  const sep = path.sep;
+  const docs = real + sep + 'Documents' + sep + 'a';
+  const noHome = { platform: process.platform, env: {}, scope: [path.parse(real).root] };
+  assert.equal(isProtected(docs, noHome).protected, true);
+  assert.equal(isSensitive(real + sep + '.ssh' + sep + 'id_rsa', { platform: process.platform, env: {} }), true);
+  // another platform with no home: cannot know where personal folders are
+  assert.equal(isProtected('/var/tmp/x', { platform: process.platform === 'win32' ? 'linux' : 'win32', env: {}, scope: ['/'] }).protected, true);
+  assert.equal(isSensitive('/var/tmp/x', { platform: process.platform === 'win32' ? 'linux' : 'win32', env: {} }), true);
+});
+
+test('I3: OneDrive for Business folders are personal folders', () => {
+  const biz = WIN_HOME + '\\OneDrive - Contoso';
+  const env = { ...WIN_ENV, OneDriveCommercial: biz };
+  assert.equal(prot('win32', biz + '\\Documents\\a', { env }).protected, true);
+  assert.equal(prot('win32', biz + '\\Desktop', { env }).protected, true);
+  assert.equal(prot('win32', biz, { env }).protected, true);
+  // pattern match under home even when the env var is not set
+  assert.equal(prot('win32', WIN_HOME + '\\OneDrive - Fabrikam Inc\\Pictures\\a.png').protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\OneDrive - Fabrikam Inc\\Documents\\a', { individuallyPicked: true }).protected, false);
+  assert.equal(prot('win32', WIN_HOME + '\\OneDrive - Fabrikam Inc\\Misc\\a').protected, false);
+  assert.equal(prot('win32', 'E:\\Work\\OD\\Documents\\a', { env: { ...WIN_ENV, OneDriveCommercial: 'E:\\Work\\OD' }, scope: ['E:\\'] }).protected, true);
+});
+
+test('I4: more OS directories are protected; cache/log/tmp stay open', () => {
+  for (const p of ['/lib/x', '/lib64/x', '/lib32/x', '/libx32/x', '/proc/1', '/sys/x', '/dev/null', '/run/x', '/var/lib/dpkg/x']) {
+    assert.equal(prot('linux', p).protected, true, p);
+  }
+  for (const p of ['/var/cache/x', '/var/log/x', '/var/tmp/x', '/opt/vendor/x']) {
+    assert.equal(prot('linux', p).protected, false, p);
+  }
+  assert.equal(prot('darwin', '/private/var/db/x').protected, true);
+  assert.equal(prot('darwin', '/var/db/x').protected, true);
+  for (const p of ['C:\\Boot\\x', 'C:\\Recovery\\x', 'C:\\System Volume Information\\x', 'C:\\pagefile.sys', 'C:\\hiberfil.sys', 'C:\\swapfile.sys', 'D:\\pagefile.sys', 'd:\\HIBERFIL.SYS']) {
+    assert.equal(prot('win32', p, { scope: ['C:\\', 'D:\\'] }).protected, true, p);
+  }
+  assert.equal(prot('win32', 'D:\\data\\pagefile.sys', { scope: ['D:\\'] }).protected, false);
+});
