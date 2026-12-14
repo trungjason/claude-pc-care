@@ -1,0 +1,56 @@
+{
+  "dirs": {
+    "all": ["~/.ssh", "~/.aws", "~/.azure", "~/.kube", "~/.gnupg", "~/.password-store"],
+    "win32": [
+      "%APPDATA%/Microsoft/Credentials",
+      "%LOCALAPPDATA%/Microsoft/Credentials",
+      "%APPDATA%/Microsoft/Protect",
+      "%APPDATA%/Microsoft/Vault",
+      "%LOCALAPPDATA%/Microsoft/Vault",
+      "%ProgramData%/Microsoft/Vault",
+      "%APPDATA%/Bitwarden",
+      "%APPDATA%/KeePass",
+      "%APPDATA%/1Password",
+      "%LOCALAPPDATA%/1Password",
+      "%LOCALAPPDATA%/Bitwarden",
+      "%APPDATA%/LastPass",
+      "%LOCALAPPDATA%/LastPass"
+    ],
+    "darwin": [
+      "~/Library/Keychains",
+      "/Library/Keychains",
+      "/System/Library/Keychains",
+      "~/Library/Application Support/Bitwarden",
+      "~/Library/Application Support/1Password",
+      "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+      "~/Library/Application Support/KeePassXC"
+    ],
+    "linux": [
+      "$XDG_CONFIG_HOME/Bitwarden",
+      "$XDG_CONFIG_HOME/1Password",
+      "$XDG_CONFIG_HOME/KeePassXC",
+      "$XDG_DATA_HOME/keyrings"
+    ]
+  },
+  "fileNames": [
+    ".env",
+    ".env.*",
+    "Login Data",
+    "Login Data For Account",
+    "Login Data-journal",
+    "Cookies",
+    "Cookies-journal",
+    "cookies.sqlite",
+    "key3.db",
+    "key4.db",
+    "logins.json",
+    "*.kdbx",
+    "*.kdb",
+    "*.keychain",
+    "*.keychain-db",
+    "*.opvault",
+    "*.agilekeychain",
+    "*.1pux",
+    "*.1pif"
+  ]
+}

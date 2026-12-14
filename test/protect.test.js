@@ -1,0 +1,296 @@
+'use strict';
+// Protected and sensitive paths (spec 6.2 rules 3 and 4). Every platform's rules are testable on any OS.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { isProtected, isSensitive } = require('../lib/protect');
+
+// Home paths are built from pieces so no personal-path literal lands in the repo (privacy test).
+const WIN_HOME = ['C:', '\\Users\\alice'].join('');
+const MAC_HOME = ['', 'Users', 'alice'].join('/');
+const LIN_HOME = '/home/u';
+const HOMES = { win32: WIN_HOME, darwin: MAC_HOME, linux: LIN_HOME };
+const WIN_ENV = {
+  LOCALAPPDATA: WIN_HOME + '\\AppData\\Local',
+  APPDATA: WIN_HOME + '\\AppData\\Roaming',
+  SystemRoot: 'C:\\Windows',
+  ProgramFiles: 'C:\\Program Files',
+  'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+};
+const ENVS = { win32: WIN_ENV, darwin: {}, linux: {} };
+const SCOPES = { win32: ['C:\\'], darwin: ['/'], linux: ['/'] };
+
+function opts(platform, extra) {
+  return { platform, home: HOMES[platform], env: ENVS[platform], scope: SCOPES[platform], ...extra };
+}
+const prot = (platform, p, extra) => isProtected(p, opts(platform, extra));
+
+const PROTECTED = [
+  ['win32', 'C:\\Windows\\System32\\x'],
+  ['win32', 'c:\\windows\\temp\\x'],
+  ['win32', 'C:/Windows/System32/x'],
+  ['win32', 'C:\\Windows'],
+  ['win32', 'C:\\Windows.\\System32\\x'],
+  ['win32', '\\\\?\\C:\\Windows\\x'],
+  ['win32', 'C:\\Program Files\\OldApp'],
+  ['win32', 'C:\\Program Files (x86)\\OldApp\\bin'],
+  ['win32', 'D:\\Program Files\\Other'],
+  ['win32', WIN_HOME + '\\Documents\\report.docx'],
+  ['win32', WIN_HOME + '\\Pictures'],
+  ['win32', WIN_HOME + '\\Desktop\\a.txt'],
+  ['win32', WIN_HOME + '\\Videos\\a.mp4'],
+  ['win32', WIN_HOME + '\\Music\\a.mp3'],
+  ['win32', WIN_HOME + '\\OneDrive\\Documents\\a.docx'],
+  ['win32', WIN_HOME + '\\OneDrive\\Desktop\\a.txt'],
+  ['win32', WIN_HOME + '\\onedrive\\pictures\\a.png'],
+  ['win32', WIN_HOME + '\\.pc-care\\quarantine\\abc'],
+  ['win32', 'C:\\data\\.pc-care-quarantine\\x'],
+  ['win32', 'D:\\x'],
+  ['win32', 'relative\\path'],
+  ['darwin', '/System/Library/x'],
+  ['darwin', '/usr/bin/env'],
+  ['darwin', '/Library/Preferences/x'],
+  ['darwin', '/Library'],
+  ['darwin', MAC_HOME + '/Library/Preferences/x'],
+  ['darwin', MAC_HOME + '/library/preferences/x'],
+  ['darwin', MAC_HOME + '/Library'],
+  ['darwin', MAC_HOME + '/Documents/a'],
+  ['darwin', MAC_HOME + '/Desktop'],
+  ['darwin', MAC_HOME + '/.pc-care/quarantine/q'],
+  ['darwin', '~/Library/Preferences/x'],
+  ['darwin', '~/Library/Caches/../Preferences/x'],
+  ['darwin', '/etc/hosts'],
+  ['darwin', '/private/etc/hosts'],
+  ['linux', '/usr/lib/x'],
+  ['linux', '/bin/sh'],
+  ['linux', '/sbin/init'],
+  ['linux', '/etc/passwd'],
+  ['linux', '/boot/vmlinuz'],
+  ['linux', LIN_HOME + '/Documents/a'],
+  ['linux', LIN_HOME + '/Music'],
+  ['linux', LIN_HOME + '/.pc-care/x'],
+  ['linux', '/work/.pc-care-quarantine/x'],
+  ['linux', 'relative/path'],
+  ['linux', ''],
+];
+
+for (const [platform, p] of PROTECTED) {
+  test(`protected (${platform}): ${p || '(empty)'}`, () => {
+    const r = prot(platform, p);
+    assert.equal(r.protected, true);
+    assert.equal(typeof r.reason, 'string');
+    assert.ok(r.reason.length > 0);
+  });
+}
+
+const OPEN = [
+  ['win32', WIN_HOME + '\\AppData\\Local\\Temp\\x'],
+  ['win32', 'C:\\Windowsish\\x'],
+  ['win32', 'C:\\ProgramData\\Vendor\\cache'],
+  ['win32', WIN_HOME + '\\Downloads\\old.exe'],
+  ['darwin', '~/Library/Caches/com.foo'],
+  ['darwin', MAC_HOME + '/Library/Caches/com.foo'],
+  ['darwin', MAC_HOME + '/Library/Logs/x.log'],
+  ['darwin', '/Library/Caches/com.foo'],
+  ['darwin', '/Library/Logs/DiagnosticReports/x'],
+  ['darwin', MAC_HOME + '/Downloads/a.dmg'],
+  ['linux', LIN_HOME + '/.cache/pip/x'],
+  ['linux', '/var/tmp/x'],
+  ['linux', LIN_HOME + '/Downloads/a.iso'],
+];
+
+for (const [platform, p] of OPEN) {
+  test(`not protected (${platform}): ${p}`, () => {
+    assert.deepEqual(prot(platform, p), { protected: false });
+  });
+}
+
+test('case-sensitive on linux: /Etc is not /etc', () => {
+  assert.equal(prot('linux', '/Etc/x').protected, false);
+  assert.equal(prot('linux', LIN_HOME + '/documents/x').protected, false);
+});
+
+test('Program Files: medium-confidence leftover stays protected, high-confidence picked individually is not', () => {
+  const p = 'C:\\Program Files\\OldApp';
+  const high = { kind: 'leftover', confidence: 'high' };
+  assert.equal(prot('win32', p, { finding: { kind: 'leftover', confidence: 'medium' }, individuallyPicked: true }).protected, true);
+  assert.equal(prot('win32', p, { finding: high, individuallyPicked: false }).protected, true);
+  assert.equal(prot('win32', p, { finding: high }).protected, true);
+  assert.equal(prot('win32', p, { finding: { kind: 'other', confidence: 'high' }, individuallyPicked: true }).protected, true);
+  assert.deepEqual(prot('win32', p, { finding: high, individuallyPicked: true }), { protected: false });
+  assert.deepEqual(prot('win32', 'C:\\Program Files (x86)\\OldApp\\a', { finding: high, individuallyPicked: true }), { protected: false });
+});
+
+test('Program Files: an uninstall action is exempt from that rule only', () => {
+  assert.deepEqual(prot('win32', 'C:\\Program Files\\OldApp', { action: 'uninstall' }), { protected: false });
+  assert.equal(prot('win32', 'C:\\Windows\\System32\\x', { action: 'uninstall' }).protected, true);
+  assert.equal(prot('win32', 'C:\\Program Files\\OldApp', { action: 'quarantine' }).protected, true);
+  // scope still applies
+  assert.equal(prot('win32', 'C:\\Program Files\\OldApp', { action: 'uninstall', scope: ['D:\\'] }).protected, true);
+});
+
+test('personal folders: unprotected only when the user picked the item individually', () => {
+  for (const [platform, p] of [
+    ['win32', WIN_HOME + '\\Documents\\a.docx'],
+    ['win32', WIN_HOME + '\\OneDrive\\Pictures\\a.png'],
+    ['darwin', MAC_HOME + '/Desktop/a'],
+    ['linux', LIN_HOME + '/Videos/a'],
+  ]) {
+    assert.equal(prot(platform, p).protected, true, p);
+    assert.deepEqual(prot(platform, p, { individuallyPicked: true }), { protected: false }, p);
+  }
+});
+
+test('individual pick never lifts OS directory, quarantine, Library or scope protection', () => {
+  const ip = { individuallyPicked: true, finding: { kind: 'leftover', confidence: 'high' } };
+  assert.equal(prot('win32', 'C:\\Windows\\x', ip).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\.pc-care\\quarantine\\x', ip).protected, true);
+  assert.equal(prot('win32', 'D:\\x', ip).protected, true);
+  assert.equal(prot('darwin', MAC_HOME + '/Library/Preferences/x', ip).protected, true);
+  assert.equal(prot('linux', '/etc/passwd', ip).protected, true);
+});
+
+test('the data dir named by PC_CARE_HOME is protected', () => {
+  const dataDir = path.join(os.tmpdir(), 'pcc-data');
+  const env = { ...ENVS.linux, PC_CARE_HOME: dataDir };
+  const r = isProtected(path.join(dataDir, 'quarantine', 'x'), { platform: process.platform, home: LIN_HOME, env, scope: [path.parse(dataDir).root] });
+  assert.equal(r.protected, true);
+});
+
+test('scope: only paths equal to or inside a scope entry are in scope', () => {
+  assert.equal(prot('win32', 'D:\\x', { scope: ['C:\\'] }).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads\\a', { scope: ['C:\\'] }).protected, false);
+  const scope = [WIN_HOME + '\\Downloads'];
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads\\a', { scope }).protected, false);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads', { scope }).protected, false);
+  assert.equal(prot('win32', WIN_HOME + '\\downloads\\A', { scope }).protected, false);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads2\\a', { scope }).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\AppData\\a', { scope }).protected, true);
+  assert.equal(prot('linux', '/var/tmp/x', { scope: ['/var/tmp'] }).protected, false);
+  assert.equal(prot('linux', '/var/tmpx/x', { scope: ['/var/tmp'] }).protected, true);
+  assert.equal(prot('linux', LIN_HOME + '/.cache/x', { scope: ['~/.cache'] }).protected, false);
+});
+
+test('scope: empty or missing scope means everything is out of scope', () => {
+  assert.equal(prot('linux', '/var/tmp/x', { scope: [] }).protected, true);
+  assert.equal(prot('linux', '/var/tmp/x', { scope: undefined }).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads\\a', { scope: [] }).protected, true);
+});
+
+test('.. cannot escape the scope or reach a protected place', () => {
+  const scope = [LIN_HOME + '/.cache'];
+  assert.equal(prot('linux', LIN_HOME + '/.cache/../.ssh/id_rsa', { scope }).protected, true);
+  assert.equal(prot('linux', LIN_HOME + '/.cache/pip/../../Documents/a', { scope }).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\Downloads\\..\\..\\..\\Windows\\x', { scope: [WIN_HOME + '\\Downloads'] }).protected, true);
+  assert.equal(prot('win32', WIN_HOME + '\\AppData\\Local\\..\\..\\Documents\\a').protected, true);
+  assert.equal(prot('linux', LIN_HOME + '/.cache/a/../b', { scope }).protected, false);
+});
+
+test('a symlink out of scope is resolved when the path exists', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-prot-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const inside = path.join(dir, 'inside');
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(inside);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'secret'), 'x');
+  try {
+    fs.symlinkSync(outside, path.join(inside, 'link'), 'junction');
+  } catch {
+    t.skip('cannot create symlinks here');
+    return;
+  }
+  const o = { platform: process.platform, home: dir, env: {}, scope: [inside] };
+  assert.equal(isProtected(path.join(inside, 'link', 'secret'), o).protected, true);
+  assert.equal(isProtected(path.join(inside, 'link', 'new-file'), o).protected, true);
+  fs.writeFileSync(path.join(inside, 'real'), 'x');
+  assert.equal(isProtected(path.join(inside, 'real'), o).protected, false);
+  assert.equal(isProtected(path.join(inside, 'missing', 'x'), o).protected, false);
+});
+
+test('invalid input is protected, never throws', () => {
+  for (const p of [undefined, null, 5, {}, 'a\0b', '   ']) {
+    assert.equal(prot('linux', p).protected, true);
+  }
+});
+
+// ---- sensitive ----
+
+const SENSITIVE = [
+  ['linux', LIN_HOME + '/.ssh/id_ed25519'],
+  ['linux', '~/.ssh/id_ed25519'],
+  ['linux', LIN_HOME + '/.ssh'],
+  ['linux', LIN_HOME + '/.aws/credentials'],
+  ['linux', LIN_HOME + '/.azure/x'],
+  ['linux', LIN_HOME + '/.kube/config'],
+  ['linux', LIN_HOME + '/.gnupg/pubring.kbx'],
+  ['linux', '/home/u/project/.env'],
+  ['linux', '/home/u/project/.env.production'],
+  ['linux', '/home/u/project/sub/../.env'],
+  ['linux', LIN_HOME + '/.config/Bitwarden/data.json'],
+  ['linux', LIN_HOME + '/vault/work.kdbx'],
+  ['linux', LIN_HOME + '/.mozilla/firefox/p.default/key4.db'],
+  ['linux', LIN_HOME + '/.config/google-chrome/Default/Login Data'],
+  ['darwin', MAC_HOME + '/Library/Keychains/login.keychain-db'],
+  ['darwin', '/Library/Keychains/System.keychain'],
+  ['darwin', MAC_HOME + '/Library/Application Support/Google/Chrome/Default/Cookies'],
+  ['darwin', MAC_HOME + '/.ssh/config'],
+  ['win32', WIN_HOME + '\\.ssh\\id_rsa'],
+  ['win32', WIN_HOME + '\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data'],
+  ['win32', WIN_HOME + '\\appdata\\local\\google\\chrome\\user data\\default\\login data'],
+  ['win32', WIN_HOME + '\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies'],
+  ['win32', WIN_HOME + '\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x.default\\key4.db'],
+  ['win32', WIN_HOME + '\\AppData\\Roaming\\Microsoft\\Credentials\\ABC123'],
+  ['win32', WIN_HOME + '\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21\\key'],
+  ['win32', WIN_HOME + '\\AppData\\Local\\Microsoft\\Vault\\x'],
+  ['win32', WIN_HOME + '\\AppData\\Roaming\\Bitwarden\\data.json'],
+  ['win32', 'D:\\code\\app\\.env'],
+];
+
+for (const [platform, p] of SENSITIVE) {
+  test(`sensitive (${platform}): ${p}`, () => {
+    assert.equal(isSensitive(p, { platform, home: HOMES[platform], env: ENVS[platform] }), true);
+  });
+}
+
+const NOT_SENSITIVE = [
+  ['linux', LIN_HOME + '/project/src/index.js'],
+  ['linux', LIN_HOME + '/project/.environment/x'],
+  ['linux', LIN_HOME + '/.sshx/a'],
+  ['linux', LIN_HOME + '/project/.env/lib/python3/site.py'],
+  ['linux', LIN_HOME + '/Downloads/a.zip'],
+  ['darwin', MAC_HOME + '/Library/Caches/com.foo/x'],
+  ['win32', WIN_HOME + '\\AppData\\Local\\Temp\\x.tmp'],
+  ['win32', 'C:\\Windows\\System32\\notepad.exe'],
+  ['win32', WIN_HOME + '\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\f_000001'],
+];
+
+for (const [platform, p] of NOT_SENSITIVE) {
+  test(`not sensitive (${platform}): ${p}`, () => {
+    assert.equal(isSensitive(p, { platform, home: HOMES[platform], env: ENVS[platform] }), false);
+  });
+}
+
+test('sensitive: honours XDG_CONFIG_HOME and falls back to defaults when env vars are missing', () => {
+  const xdg = { XDG_CONFIG_HOME: '/custom/cfg' };
+  assert.equal(isSensitive('/custom/cfg/Bitwarden/x', { platform: 'linux', home: LIN_HOME, env: xdg }), true);
+  assert.equal(isSensitive(LIN_HOME + '/.config/Bitwarden/x', { platform: 'linux', home: LIN_HOME, env: {} }), true);
+  assert.equal(isSensitive(WIN_HOME + '\\AppData\\Roaming\\Microsoft\\Credentials\\x', { platform: 'win32', home: WIN_HOME, env: {} }), true);
+  const odd = { APPDATA: 'E:\\Roam' };
+  assert.equal(isSensitive('E:\\Roam\\Microsoft\\Credentials\\x', { platform: 'win32', home: WIN_HOME, env: odd }), true);
+});
+
+test('sensitive: invalid input is never sensitive-by-crash; a relative .env still asks', () => {
+  assert.equal(isSensitive(undefined, { platform: 'linux', home: LIN_HOME, env: {} }), false);
+  assert.equal(isSensitive('.env', { platform: 'linux', home: LIN_HOME, env: {} }), true);
+});
+
+test('the pattern data files are valid JSON with the expected top-level keys', () => {
+  const dir = path.join(__dirname, '..', 'data');
+  const prot = JSON.parse(fs.readFileSync(path.join(dir, 'protected-paths.json'), 'utf8'));
+  const sens = JSON.parse(fs.readFileSync(path.join(dir, 'sensitive-paths.json'), 'utf8'));
+  assert.ok(prot.osDirs && prot.library && prot.programFiles && prot.personal);
+  assert.ok(sens.dirs && Array.isArray(sens.fileNames));
+});

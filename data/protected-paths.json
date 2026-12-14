@@ -1,0 +1,19 @@
+{
+  "osDirs": {
+    "win32": ["%SystemRoot%"],
+    "unix": ["/System", "/usr", "/bin", "/sbin", "/etc", "/boot"],
+    "darwin": ["/private/etc"]
+  },
+  "library": {
+    "roots": ["/Library", "~/Library"],
+    "allowedSubfolders": ["Caches", "Logs"]
+  },
+  "programFiles": ["%ProgramFiles%", "%ProgramFiles(x86)%", "%ProgramW6432%", "C:/Program Files", "C:/Program Files (x86)"],
+  "programFilesNamePrefix": "program files",
+  "personal": {
+    "roots": ["~", "~/OneDrive", "%OneDrive%", "%OneDriveConsumer%"],
+    "folders": ["Documents", "Pictures", "Desktop", "Videos", "Music"],
+    "xdg": ["$XDG_DOCUMENTS_DIR", "$XDG_PICTURES_DIR", "$XDG_DESKTOP_DIR", "$XDG_VIDEOS_DIR", "$XDG_MUSIC_DIR"]
+  },
+  "quarantineSegment": ".pc-care-quarantine"
+}
