@@ -191,6 +191,37 @@ test('quarantine purge --older-than asks and counts the old batches', (t) => {
   assert.match(reason(g.ask(g.shell(g.cli('quarantine purge --older-than 90d')))), /0 batches older than 90 days/);
 });
 
+test('a riskier pc-care subcommand does not hide an act behind it', (t) => {
+  const g = setup(t);
+  g.approve('a1', 'b2');
+  for (const sep of [';', '&&', '||']) {
+    const r = g.ask(g.shell(g.cli(`quarantine purge --run ${RUN_ID}`) + ` ${sep} ` + g.cli('act --session A')));
+    assert.equal(decision(r), 'ask', sep);
+    assert.match(reason(r), /Title a1/);
+    assert.match(reason(r), /Title b2/);
+    assert.match(reason(r), /no quarantine batch/);
+  }
+  const both = g.ask(g.shell(g.cli(`restore ${RUN_ID}`) + '; ' + g.cli('act --session A')));
+  assert.match(reason(both), /pc-care restore/);
+  assert.match(reason(both), /Title a1/);
+});
+
+test('a describer that throws keeps the ask and the other reasons', (t) => {
+  const g = setup(t);
+  g.batch(RUN_ID, '2026-06-01T10:10:10.000Z');
+  g.approve('a1');
+  // listing the quarantine blows up, outside the lister's own error handling
+  const bad = { ...fs, readdirSync: () => [{ name: RUN_ID, isDirectory() { throw new Error('boom'); } }] };
+  const cmd = 'sudo ' + g.cli(`restore ${RUN_ID}`) + '; ' + g.cli('act --session A');
+  const r = decide(g.shell(cmd), { ...g.opts, fs: bad });
+  assert.equal(decision(r), 'ask');
+  assert.match(reason(r), /Elevation requested: sudo/);
+  assert.ok(reason(r).includes('pc-care restore: could not describe this action; check before allowing.'));
+  assert.match(reason(r), /Title a1/);
+  // control: without the failing fs the restore is described normally
+  assert.match(reason(g.ask(g.shell(cmd))), new RegExp(RUN_ID + ' \\(2'));
+});
+
 test('elevation asks, naming the verbs', (t) => {
   const g = setup(t);
   const r = g.ask(g.shell('sudo ls'));
@@ -303,9 +334,13 @@ test('hook prints nothing when there is no decision', async (t) => {
 test('hook finds the plugin root itself when CLAUDE_PLUGIN_ROOT is unset', async (t) => {
   const g = setup(t, new Date());
   const root = path.join(__dirname, '..');
-  const h = hookIo(g.env, JSON.stringify(g.shell(`sudo node "${fwd(root)}/bin/pc-care.js" report`)));
+  const h = hookIo(g.env, JSON.stringify(g.shell(`node "${fwd(root)}/bin/pc-care.js" act --session A`)));
   assert.equal(await main(['hook'], h.io), 0);
-  assert.equal(JSON.parse(h.out[0]).hookSpecificOutput.permissionDecision, 'ask');
+  // a failed detection would classify this as a plain command and print nothing
+  assert.equal(h.out.length, 1);
+  const r = JSON.parse(h.out[0]).hookSpecificOutput;
+  assert.equal(r.permissionDecision, 'ask');
+  assert.match(r.permissionDecisionReason, /no approved plan/);
 });
 
 test('malformed or empty stdin: exit 0, no output, one line in guard.log', async (t) => {
