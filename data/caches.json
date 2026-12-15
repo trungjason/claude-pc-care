@@ -1,0 +1,421 @@
+[
+  {
+    "id": "user-temp",
+    "platforms": ["win32"],
+    "category": "temporary files",
+    "title": "Temporary files (user Temp folder)",
+    "tier": "safe",
+    "paths": ["%TEMP%"],
+    "contents": true,
+    "minAgeHours": 24,
+    "reason": "Programs recreate any temporary file they still need.",
+    "note": "Items changed in the last 24 hours are left alone: running programs, including Claude Code, keep live files here."
+  },
+  {
+    "id": "windows-temp",
+    "platforms": ["win32"],
+    "category": "system cache",
+    "title": "Windows Temp",
+    "tier": "safe",
+    "needsAdmin": true,
+    "paths": ["%SystemRoot%/Temp"],
+    "infoOnly": "Open Settings > System > Storage > Temporary files, tick what you want removed, and let Windows do it.",
+    "reason": "Temporary files of Windows and installers; Windows protects this folder, so pc-care only shows its size."
+  },
+  {
+    "id": "windows-update-cleanup",
+    "platforms": ["win32"],
+    "category": "system cache",
+    "title": "Windows Update cleanup",
+    "tier": "safe",
+    "needsAdmin": true,
+    "paths": [],
+    "location": "%SystemRoot%/WinSxS",
+    "nativeClean": {
+      "command": ["Dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+      "reversible": false,
+      "timeoutMs": 1800000
+    },
+    "reason": "Removes superseded versions of Windows components that updates left behind, using Windows' own cleanup.",
+    "note": "The space it frees is only known after it runs, and it can take several minutes."
+  },
+  {
+    "id": "windows-update-download",
+    "platforms": ["win32"],
+    "category": "system cache",
+    "title": "Windows Update download folder",
+    "tier": "safe",
+    "needsAdmin": true,
+    "paths": ["%SystemRoot%/SoftwareDistribution/Download"],
+    "infoOnly": "Open Settings > System > Storage > Temporary files and tick Windows Update Cleanup or Downloads cache entries.",
+    "reason": "Update packages Windows already installed or can download again; Windows protects this folder, so pc-care only shows its size."
+  },
+  {
+    "id": "delivery-optimization",
+    "platforms": ["win32"],
+    "category": "system cache",
+    "title": "Delivery Optimization cache",
+    "tier": "safe",
+    "needsAdmin": true,
+    "paths": [
+      "%SystemRoot%/ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache",
+      "%SystemRoot%/SoftwareDistribution/DeliveryOptimization"
+    ],
+    "infoOnly": "Open Settings > System > Storage > Temporary files and tick Delivery Optimization Files.",
+    "reason": "Update pieces Windows keeps to share with other PCs; Windows protects this folder, so pc-care only shows its size."
+  },
+  {
+    "id": "chrome-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "browser cache",
+    "title": "Google Chrome cache",
+    "tier": "safe",
+    "paths": {
+      "win32": [
+        "%LOCALAPPDATA%/Google/Chrome/User Data/*/Cache",
+        "%LOCALAPPDATA%/Google/Chrome/User Data/*/Code Cache",
+        "%LOCALAPPDATA%/Google/Chrome/User Data/*/GPUCache"
+      ],
+      "darwin": ["~/Library/Caches/Google/Chrome/*/Cache"],
+      "linux": [
+        "$XDG_CACHE_HOME/google-chrome/*/Cache",
+        "$XDG_CACHE_HOME/google-chrome/*/Code Cache",
+        "$XDG_CACHE_HOME/google-chrome/*/GPUCache",
+        "~/.config/google-chrome/*/Code Cache",
+        "~/.config/google-chrome/*/GPUCache"
+      ]
+    },
+    "reason": "Pages and scripts the browser downloads again as needed; only cache folders are listed, never passwords, cookies, history or bookmarks.",
+    "note": "Close the browser first: files it has open are skipped."
+  },
+  {
+    "id": "edge-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "browser cache",
+    "title": "Microsoft Edge cache",
+    "tier": "safe",
+    "paths": {
+      "win32": [
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Cache",
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Code Cache",
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/GPUCache"
+      ],
+      "darwin": ["~/Library/Caches/Microsoft Edge/*/Cache"],
+      "linux": [
+        "$XDG_CACHE_HOME/microsoft-edge/*/Cache",
+        "$XDG_CACHE_HOME/microsoft-edge/*/Code Cache",
+        "$XDG_CACHE_HOME/microsoft-edge/*/GPUCache",
+        "~/.config/microsoft-edge/*/Code Cache",
+        "~/.config/microsoft-edge/*/GPUCache"
+      ]
+    },
+    "reason": "Pages and scripts the browser downloads again as needed; only cache folders are listed, never passwords, cookies, history or bookmarks.",
+    "note": "Close the browser first: files it has open are skipped."
+  },
+  {
+    "id": "firefox-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "browser cache",
+    "title": "Mozilla Firefox cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/cache2"],
+      "darwin": ["~/Library/Caches/Firefox/Profiles/*/cache2"],
+      "linux": ["$XDG_CACHE_HOME/mozilla/firefox/*/cache2"]
+    },
+    "reason": "Pages the browser downloads again as needed; only the cache folder is listed, never passwords, cookies, history or bookmarks.",
+    "note": "Close the browser first: files it has open are skipped."
+  },
+  {
+    "id": "brave-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "browser cache",
+    "title": "Brave cache",
+    "tier": "safe",
+    "paths": {
+      "win32": [
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cache",
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Code Cache",
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/GPUCache"
+      ],
+      "darwin": ["~/Library/Caches/BraveSoftware/Brave-Browser/*/Cache"],
+      "linux": [
+        "$XDG_CACHE_HOME/BraveSoftware/Brave-Browser/*/Cache",
+        "$XDG_CACHE_HOME/BraveSoftware/Brave-Browser/*/Code Cache",
+        "$XDG_CACHE_HOME/BraveSoftware/Brave-Browser/*/GPUCache",
+        "~/.config/BraveSoftware/Brave-Browser/*/Code Cache",
+        "~/.config/BraveSoftware/Brave-Browser/*/GPUCache"
+      ]
+    },
+    "reason": "Pages and scripts the browser downloads again as needed; only cache folders are listed, never passwords, cookies, history or bookmarks.",
+    "note": "Close the browser first: files it has open are skipped."
+  },
+  {
+    "id": "npm-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "npm cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/npm-cache"],
+      "darwin": ["~/.npm"],
+      "linux": ["~/.npm"]
+    },
+    "nativeClean": { "command": ["npm", "cache", "clean", "--force"], "reversible": false },
+    "reason": "Downloaded packages npm fetches again when a project needs them."
+  },
+  {
+    "id": "pnpm-store",
+    "platforms": ["win32", "linux"],
+    "category": "package cache",
+    "title": "pnpm store",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/pnpm/store"],
+      "linux": ["~/.local/share/pnpm/store"]
+    },
+    "nativeClean": { "command": ["pnpm", "store", "prune"], "reversible": false },
+    "reason": "Packages pnpm downloads again when a project needs them.",
+    "note": "pnpm store prune removes only packages no project uses any more, so the space freed may be smaller than the size shown."
+  },
+  {
+    "id": "pnpm-store-macos",
+    "platforms": ["darwin"],
+    "category": "package cache",
+    "title": "pnpm store",
+    "tier": "safe",
+    "paths": ["~/Library/pnpm/store"],
+    "infoOnly": "Run pnpm store prune in a terminal.",
+    "reason": "Packages pnpm downloads again when a project needs them; macOS protects ~/Library outside Caches and Logs, so pc-care only shows its size.",
+    "note": "pnpm store prune removes only packages no project uses any more, so the space freed may be smaller than the size shown."
+  },
+  {
+    "id": "yarn-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "Yarn cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/Yarn/Cache"],
+      "darwin": ["~/Library/Caches/Yarn"],
+      "linux": ["$XDG_CACHE_HOME/yarn"]
+    },
+    "nativeClean": { "command": ["yarn", "cache", "clean"], "reversible": false },
+    "reason": "Downloaded packages Yarn fetches again when a project needs them."
+  },
+  {
+    "id": "pip-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "pip cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/pip/Cache"],
+      "darwin": ["~/Library/Caches/pip"],
+      "linux": ["$XDG_CACHE_HOME/pip"]
+    },
+    "nativeClean": { "command": ["pip", "cache", "purge"], "reversible": false },
+    "reason": "Downloaded Python packages and built wheels that pip fetches or builds again when needed."
+  },
+  {
+    "id": "nuget-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "NuGet caches",
+    "tier": "safe",
+    "paths": {
+      "win32": ["~/.nuget/packages", "%LOCALAPPDATA%/NuGet/v3-cache", "%LOCALAPPDATA%/NuGet/plugins-cache"],
+      "darwin": ["~/.nuget/packages", "~/.local/share/NuGet/v3-cache", "~/.local/share/NuGet/plugins-cache"],
+      "linux": ["~/.nuget/packages", "~/.local/share/NuGet/v3-cache", "~/.local/share/NuGet/plugins-cache"]
+    },
+    "nativeClean": { "command": ["dotnet", "nuget", "locals", "all", "--clear"], "reversible": false },
+    "reason": "Downloaded .NET packages that a restore fetches again when a project needs them (needs a network connection)."
+  },
+  {
+    "id": "gradle-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "Gradle caches",
+    "tier": "safe",
+    "paths": ["~/.gradle/caches"],
+    "reason": "Dependencies and build data Gradle downloads or rebuilds on the next build (needs a network connection).",
+    "note": "Stop Gradle first (gradle --stop): files a running daemon holds are skipped."
+  },
+  {
+    "id": "maven-repository",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "Maven local repository",
+    "tier": "check",
+    "paths": ["~/.m2/repository"],
+    "reason": "Downloaded dependencies Maven fetches again; check first because it also holds anything you installed locally with mvn install, which cannot be downloaded again.",
+    "note": "Builds without a network connection will fail until it is filled again."
+  },
+  {
+    "id": "cargo-registry",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "Cargo registry downloads",
+    "tier": "safe",
+    "paths": ["~/.cargo/registry/cache", "~/.cargo/registry/src"],
+    "reason": "Crate downloads and unpacked sources that cargo fetches again when a project needs them."
+  },
+  {
+    "id": "go-build-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "Go build cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/go-build"],
+      "darwin": ["~/Library/Caches/go-build"],
+      "linux": ["$XDG_CACHE_HOME/go-build"]
+    },
+    "nativeClean": { "command": ["go", "clean", "-cache"], "reversible": false },
+    "reason": "Compiled packages Go rebuilds when needed; the next build is slower once."
+  },
+  {
+    "id": "composer-cache",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "package cache",
+    "title": "Composer cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/Composer"],
+      "darwin": ["~/Library/Caches/composer"],
+      "linux": ["$XDG_CACHE_HOME/composer"]
+    },
+    "nativeClean": { "command": ["composer", "clear-cache"], "reversible": false },
+    "reason": "Downloaded PHP packages that Composer fetches again when a project needs them."
+  },
+  {
+    "id": "cocoapods-cache",
+    "platforms": ["darwin"],
+    "category": "package cache",
+    "title": "CocoaPods cache",
+    "tier": "safe",
+    "paths": ["~/Library/Caches/CocoaPods"],
+    "nativeClean": { "command": ["pod", "cache", "clean", "--all"], "reversible": false },
+    "reason": "Downloaded pods that CocoaPods fetches again when a project needs them."
+  },
+  {
+    "id": "xcode-derived-data",
+    "platforms": ["darwin"],
+    "category": "developer cache",
+    "title": "Xcode DerivedData",
+    "tier": "safe",
+    "paths": ["~/Library/Developer/Xcode/DerivedData"],
+    "infoOnly": "In Xcode open Settings > Locations, click the arrow next to Derived Data, and delete its folders in Finder.",
+    "reason": "Build output Xcode rebuilds on demand; macOS protects ~/Library/Developer, so pc-care only shows its size."
+  },
+  {
+    "id": "ios-simulator-caches",
+    "platforms": ["darwin"],
+    "category": "developer cache",
+    "title": "iOS Simulator caches",
+    "tier": "safe",
+    "paths": ["~/Library/Developer/CoreSimulator/Caches"],
+    "infoOnly": "Quit Simulator and run xcrun simctl delete unavailable, or remove simulators in Xcode > Window > Devices and Simulators.",
+    "reason": "Caches the simulators rebuild; macOS protects ~/Library/Developer, so pc-care only shows its size."
+  },
+  {
+    "id": "homebrew-cache",
+    "platforms": ["darwin", "linux"],
+    "category": "package cache",
+    "title": "Homebrew download cache",
+    "tier": "safe",
+    "paths": {
+      "darwin": ["~/Library/Caches/Homebrew"],
+      "linux": ["$XDG_CACHE_HOME/Homebrew"]
+    },
+    "reason": "Installer downloads Homebrew fetches again if a formula is reinstalled."
+  },
+  {
+    "id": "android-avd",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "developer cache",
+    "title": "Android emulator images",
+    "tier": "check",
+    "paths": ["~/.android/avd"],
+    "reason": "Virtual devices for the Android emulator; check first because each one holds its own apps and data, and they must be created again if removed."
+  },
+  {
+    "id": "linux-user-cache",
+    "platforms": ["linux"],
+    "category": "user cache",
+    "title": "Other items in ~/.cache",
+    "tier": "check",
+    "paths": ["$XDG_CACHE_HOME"],
+    "contents": true,
+    "excludeClaimed": true,
+    "reason": "Caches of programs pc-care has no specific rule for; most are rebuilt, but check first because a program may keep something it cannot recreate here.",
+    "note": "Folders covered by another item (pip, yarn, Go, thumbnails, browsers) are not repeated here."
+  },
+  {
+    "id": "thumbnail-cache",
+    "platforms": ["win32", "linux"],
+    "category": "user cache",
+    "title": "Thumbnail cache",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/Microsoft/Windows/Explorer/thumbcache_*.db"],
+      "linux": ["$XDG_CACHE_HOME/thumbnails"]
+    },
+    "reason": "Preview images that the file manager redraws when you open a folder.",
+    "note": "The system may keep some files open; those are skipped."
+  },
+  {
+    "id": "crash-dumps",
+    "platforms": ["win32", "darwin"],
+    "category": "crash reports",
+    "title": "Crash dumps and diagnostic reports",
+    "tier": "safe",
+    "paths": {
+      "win32": ["%LOCALAPPDATA%/CrashDumps"],
+      "darwin": ["~/Library/Logs/DiagnosticReports"]
+    },
+    "contents": true,
+    "minAgeHours": 24,
+    "reason": "Reports written after a program crashed; they only help someone debugging that crash."
+  },
+  {
+    "id": "crash-dumps-system",
+    "platforms": ["linux"],
+    "category": "crash reports",
+    "title": "Crash reports in /var/crash",
+    "tier": "safe",
+    "needsAdmin": true,
+    "paths": ["/var/crash"],
+    "contents": true,
+    "minAgeHours": 24,
+    "reason": "Reports written after a program crashed; they only help someone debugging that crash."
+  },
+  {
+    "id": "journal-logs",
+    "platforms": ["linux"],
+    "category": "system cache",
+    "title": "Systemd journal logs",
+    "tier": "safe",
+    "needsAdmin": true,
+    "paths": [],
+    "location": "/var/log/journal",
+    "nativeClean": { "command": ["journalctl", "--vacuum-time=30d"], "reversible": false },
+    "reason": "Removes journal entries older than 30 days with journalctl's own command; recent logs stay.",
+    "note": "The space it frees is only known after it runs."
+  },
+  {
+    "id": "recycle-bin",
+    "platforms": ["win32", "darwin", "linux"],
+    "category": "recycle bin",
+    "title": "Recycle Bin / Trash",
+    "tier": "check",
+    "paths": [],
+    "location": {
+      "win32": "<drive>:/$Recycle.Bin",
+      "darwin": "~/.Trash",
+      "linux": "~/.local/share/Trash"
+    },
+    "emptyBin": true,
+    "reason": "Files you deleted but may still want back; emptying cannot be undone."
+  }
+]

@@ -21,7 +21,7 @@ const NOW = new Date('2026-06-15T12:00:00Z');
 const Q = { type: 'quarantine', reversible: true };
 const DEL = { type: 'delete-permanent', reversible: false };
 const NPM = { type: 'native-clean', reversible: false, command: ['npm', 'cache', 'clean', '--force'] };
-const BIN = { type: 'empty-bin', reversible: false };
+const BIN = { type: 'empty-bin', reversible: false, drive: 'C' };
 const PS_KEY = 'powershell.exe -NoProfile -NonInteractive -Command -';
 
 // `work` stands in for a volume root (ctx.volumeRoot keeps the quarantine inside it); scope is work/scope.
@@ -406,7 +406,7 @@ test('empty-bin: win32 asks PowerShell to clear the bin (explicit id only)', { s
   s.approve([s.finding('fb', [], [BIN], { sizeBytes: 5000 })], ['fb']);
   const r = await s.go();
   assert.deepEqual(r.done, ['fb']);
-  assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -Force -ErrorAction SilentlyContinue');
+  assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -DriveLetter C -Force -ErrorAction SilentlyContinue');
 });
 
 test('empty-bin: a failing PowerShell call is a skip', { skip: process.platform !== 'win32' }, async (t) => {
@@ -414,6 +414,29 @@ test('empty-bin: a failing PowerShell call is a skip', { skip: process.platform 
   s.ctx.exec = fakeExec({ [PS_KEY]: { code: 1, stderr: 'no' } });
   s.approve([s.finding('fb', [], [BIN])], ['fb']);
   assert.deepEqual((await s.go()).skipped, [{ id: 'fb', reason: 'e_native_failed' }]);
+});
+
+test('empty-bin on win32 clears only the named drive: a missing or odd drive runs nothing', async () => {
+  const ex = fakeExec({ [PS_KEY]: { code: 0 } });
+  const lower = await emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive: 'd' } }, { platform: 'win32', exec: ex });
+  assert.equal(lower.freedBytes, 5);
+  assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -DriveLetter D -Force -ErrorAction SilentlyContinue');
+  for (const drive of [undefined, '', 'C:', 'CD', '1', 'C; Remove-Item x', ' C', 7, null]) {
+    const ex2 = fakeExec({});
+    await assert.rejects(
+      emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive } }, { platform: 'win32', exec: ex2 }),
+      (e) => e.code === 'E_BAD_DRIVE',
+      `drive ${JSON.stringify(drive)}`,
+    );
+    assert.equal(ex2.calls.length, 0);
+  }
+  // darwin and linux have one trash per user: no drive needed
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-bin2-'));
+  try {
+    assert.equal((await emptyBin({ sizeBytes: 0, action: BIN }, { platform: 'linux', home })).freedBytes, 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('empty-bin on darwin clears ~/.Trash and on linux the Trash files and info folders', async (t) => {
