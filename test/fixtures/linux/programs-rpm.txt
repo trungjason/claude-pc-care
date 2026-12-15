@@ -1,0 +1,3 @@
+bash	1800000	5.1.8-6.el9	Example Vendor
+foo-viewer	20971520	2.0-1	(none)
+glibc	9000000	2.34-1	Example Vendor

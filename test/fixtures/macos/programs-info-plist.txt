@@ -1,0 +1,8 @@
+{
+    CFBundleExecutable = "Foo Studio";
+    CFBundleIdentifier = "com.contoso.foostudio";
+    CFBundleName = "Foo Studio";
+    CFBundleShortVersionString = "4.2";
+    CFBundleVersion = 420;
+    LSMinimumSystemVersion = "12.0";
+}

@@ -1,0 +1,2 @@
+foo-studio 4.2
+bar-tool 1.0.3 1.0.2

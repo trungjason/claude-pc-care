@@ -1,0 +1,47 @@
+[
+  {
+    "key": "FooStudio",
+    "name": "Foo Studio",
+    "publisher": "Contoso Software",
+    "version": "4.2",
+    "installDate": "20240101",
+    "installLocation": "C:\\Program Files\\Foo Studio\\",
+    "estimatedSize": 524288,
+    "uninstallString": "\"C:\\Program Files\\Foo Studio\\unins000.exe\" /SILENT",
+    "displayIcon": "C:\\Program Files\\Foo Studio\\foostudio.exe,0",
+    "windowsInstaller": null,
+    "systemComponent": null,
+    "parentKeyName": null,
+    "releaseType": null
+  },
+  {
+    "key": "BarTools",
+    "name": "Bar Tools",
+    "publisher": "Contoso Software",
+    "version": "1.0",
+    "installDate": null,
+    "installLocation": null,
+    "estimatedSize": 1024,
+    "uninstallString": "C:\\Program Files\\Bar Tools\\uninstall.exe",
+    "displayIcon": null,
+    "windowsInstaller": null,
+    "systemComponent": 1,
+    "parentKeyName": null,
+    "releaseType": null
+  },
+  {
+    "key": "{3F2504E0-4F89-11D3-9A0C-0305E82C3301}",
+    "name": "Baz Notes",
+    "publisher": "Fabrikam",
+    "version": "2.1.0",
+    "installDate": "20230315",
+    "installLocation": "D:\\Apps\\Baz Notes",
+    "estimatedSize": null,
+    "uninstallString": "MsiExec.exe /I{3F2504E0-4F89-11D3-9A0C-0305E82C3301}",
+    "displayIcon": null,
+    "windowsInstaller": 1,
+    "systemComponent": null,
+    "parentKeyName": null,
+    "releaseType": null
+  }
+]

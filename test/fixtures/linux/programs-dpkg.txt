@@ -1,0 +1,5 @@
+bash	1024	5.1-6
+foo-viewer	20480	2.0-1
+libfoo1	300	2.0-1
+baz-editor	51200	1.4.2
+url-handler	10	0.3

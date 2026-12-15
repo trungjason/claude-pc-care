@@ -1,0 +1,5 @@
+Name               Version   Rev    Tracking       Publisher   Notes
+core20             20240111  2182   latest/stable  canonical✓  base
+snapd              2.61      21184  latest/stable  canonical✓  snapd
+gtk-common-themes  0.1-81    1535   latest/stable  canonical✓  -
+tool-snap          3.0       12     latest/stable  example✓    -
