@@ -62,3 +62,12 @@ test('tmpHome creates a fresh directory and sets PC_CARE_HOME', () => {
   assert.equal(fs.statSync(a).isDirectory(), true);
   assert.notEqual(tmpHome(), a);
 });
+
+test('hooks.json: one PreToolUse hook on every tool, run through node with a 10 s timeout', () => {
+  const h = readJson('hooks', 'hooks.json');
+  assert.deepEqual(Object.keys(h.hooks), ['PreToolUse']);
+  assert.deepEqual(h.hooks.PreToolUse, [{
+    matcher: '*',
+    hooks: [{ type: 'command', command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js', 'hook'], timeout: 10 }],
+  }]);
+});

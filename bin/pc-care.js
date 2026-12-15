@@ -21,6 +21,7 @@ const COMMANDS = {
   restore: require('../lib/cli/restore'),
   plan: require('../lib/cli/plan'),
   act: require('../lib/cli/act'),
+  hook: require('../lib/cli/hook'), // internal PreToolUse entry point; deliberately not in USAGE
 };
 
 function version() {
