@@ -1,5 +1,7 @@
-bash	1024	5.1-6
-foo-viewer	20480	2.0-1
-libfoo1	300	2.0-1
-baz-editor	51200	1.4.2
-url-handler	10	0.3
+bash	1024	5.1-6	ii 
+foo-viewer	20480	2.0-1	ii 
+libfoo1:amd64	300	2.0-1	ii 
+libfoo1:i386	280	2.0-1	ii 
+baz-editor	51200	1.4.2	ii 
+url-handler	10	0.3	ii 
+old-removed	500	1.0	rc 

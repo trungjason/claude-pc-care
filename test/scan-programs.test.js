@@ -6,8 +6,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { listPrograms, scanPrograms, splitCommand, REGISTRY_SCRIPT } = require('../lib/scan/disk/programs');
-const { lastUsed, decodeUserAssist, filetimeToMs, USERASSIST_SCRIPT } = require('../lib/scan/disk/lastused');
+const { listPrograms, listProgramsDetailed, scanPrograms, scanProgramsDetailed, splitCommand, REGISTRY_SCRIPT, RUNNING_SCRIPT } = require('../lib/scan/disk/programs');
+const { lastUsed, answeredSources, decodeUserAssist, filetimeToMs, USERASSIST_SCRIPT } = require('../lib/scan/disk/lastused');
 const { validate } = require('../lib/findings');
 const { isProtected } = require('../lib/protect');
 const { evaluateSelection } = require('../lib/plan');
@@ -24,16 +24,22 @@ const userAssistFixture = () => JSON.parse(fixture('windows', 'programs-userassi
 const rot13 = (s) => s.replace(/[a-z]/gi, (c) => String.fromCharCode(((c.charCodeAt(0) - (c <= 'Z' ? 65 : 97) + 13) % 26) + (c <= 'Z' ? 65 : 97)));
 const filetime = (ms) => String((BigInt(ms) + 11644473600000n) * 10000n);
 const OLD = '20200101';
+const ABSENT = { code: -1, error: 'ENOENT', stderr: 'not found' };
 
-// ctx.fs: the in-memory fs plus what the real fs has and mem-fs lacks (stat with atime, readFile).
-function withExtras(base, { atimes = {}, contents = {} } = {}) {
+// ctx.fs: the in-memory fs plus what the real fs has and mem-fs lacks (stat with atime, readFile, readlink).
+function withExtras(base, { atimes = {}, contents = {}, links = {} } = {}) {
+  const enoent = (p) => Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
   return {
     promises: {
       ...base.promises,
       stat: async (p) => ({ ...(await base.promises.lstat(p)), atimeMs: atimes[p] || 0 }),
       readFile: async (p) => {
-        if (!(p in contents)) throw Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
+        if (!(p in contents)) throw enoent(p);
         return contents[p];
+      },
+      readlink: async (p) => {
+        if (!(p in links)) throw enoent(p);
+        return links[p];
       },
     },
   };
@@ -58,15 +64,24 @@ function mk(platform, { files = {}, fsOpts = {}, extras, exec, scope, isAdmin = 
   return { ctx, logs };
 }
 
-// Windows exec: the registry query and the UserAssist query are told apart by their script.
-function winExec({ registry = [], userAssist = [], fsutil = 'DisableLastAccess = 1  (User Managed, Disabled)', raw } = {}) {
+// Windows exec: the registry, UserAssist and running-process queries are told apart by their script.
+// registry rows travel in the {rows, errors, missing} envelope the script prints.
+function winExec({ registry = [], userAssist = [], running = [], fsutil = 'DisableLastAccess = 1  (User Managed, Disabled)', errors = 0, missing = 0, raw = {}, fail = {} } = {}) {
   return fakeExec((cmd, args, opts) => {
     if (cmd === 'powershell.exe') {
       const s = String(opts.input);
-      if (s.includes('UserAssist')) return { stdout: raw && raw.userAssist !== undefined ? raw.userAssist : JSON.stringify(userAssist) };
-      if (s.includes('Uninstall')) return { stdout: raw && raw.registry !== undefined ? raw.registry : JSON.stringify(registry) };
+      const which = s.includes('UserAssist') ? 'userAssist' : s.includes('Win32_Process') ? 'running' : s.includes('Uninstall') ? 'registry' : null;
+      if (which) {
+        if (fail[which]) {
+          if (fail[which] === 'throw') throw new Error('spawn failed');
+          return fail[which];
+        }
+        if (raw[which] !== undefined) return { stdout: raw[which] };
+        const body = { registry: { rows: registry, errors, missing }, userAssist, running }[which];
+        return { stdout: JSON.stringify(body) };
+      }
     }
-    if (cmd === 'fsutil') return { stdout: fsutil };
+    if (cmd === 'fsutil') return typeof fsutil === 'object' ? fsutil : { stdout: fsutil };
     throw new Error(`unexpected ${cmd}`);
   });
 }
@@ -79,12 +94,18 @@ const row = (o = {}) => ({
 
 const FOO_DIR = 'C:\\Program Files\\Foo Studio';
 const FOO_FILES = { [`${FOO_DIR}\\foostudio.exe`]: 4096, [`${FOO_DIR}\\unins000.exe`]: 100, [`${FOO_DIR}\\data.bin`]: 1000 };
+const FOO = { name: 'Foo Studio', publisher: 'Contoso Software', version: '4.2', installDir: FOO_DIR, executables: [`${FOO_DIR}\\foostudio.exe`], source: 'registry' };
+const NO_RECORD = { at: null, source: 'none', confidence: 'low' };
 
 // ---------------------------------------------------------------- win32: listing
 
 test('win32: registry fixture with 3 apps (one SystemComponent) lists 2 programs with parsed fields', async () => {
   const { ctx } = mk('win32', { files: { ...FOO_FILES, 'D:\\Apps\\Baz Notes\\baz.exe': 10 }, exec: winExec({ registry: registryFixture() }) });
+  const detailed = await listProgramsDetailed(ctx);
+  assert.equal(detailed.complete, true);
+  assert.deepEqual(detailed.failed, []);
   const programs = await listPrograms(ctx);
+  assert.deepEqual(programs, detailed.programs);
   assert.deepEqual(programs.map((p) => p.name), ['Foo Studio', 'Baz Notes']);
   const [foo, baz] = programs;
   assert.equal(foo.publisher, 'Contoso Software');
@@ -95,18 +116,21 @@ test('win32: registry fixture with 3 apps (one SystemComponent) lists 2 programs
   assert.equal(foo.source, 'registry');
   assert.deepEqual(foo.uninstall, { kind: 'exe', command: [`${FOO_DIR}\\unins000.exe`, '/SILENT'] });
   assert.deepEqual(foo.executables, [`${FOO_DIR}\\foostudio.exe`]); // the uninstaller is not an executable of the program
+  assert.equal(foo.executablesPartial, undefined);
   assert.equal(baz.installDir, 'D:\\Apps\\Baz Notes');
   assert.equal(baz.sizeBytes, undefined); // no EstimatedSize: sized later, only if it becomes a finding
   assert.deepEqual(baz.uninstall, { kind: 'msi', id: '{3F2504E0-4F89-11D3-9A0C-0305E82C3301}', command: ['msiexec.exe', '/x', '{3F2504E0-4F89-11D3-9A0C-0305E82C3301}'] });
 });
 
-test('win32: the PowerShell script sets UTF-8 first and keeps every statement on one line', async () => {
-  for (const script of [REGISTRY_SCRIPT, USERASSIST_SCRIPT]) {
+test('win32: the PowerShell scripts set UTF-8 first and keep every statement on one line', async () => {
+  for (const script of [REGISTRY_SCRIPT, USERASSIST_SCRIPT, RUNNING_SCRIPT]) {
     const lines = script.split('\n');
     assert.equal(lines[0], '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8');
     assert.ok(lines.every((l) => !/[{,|(]\s*$/.test(l)), 'no line ends mid-statement');
     assert.doesNotMatch(script, /Remove-|Set-ItemProperty|Start-Process|Stop-|Invoke-Expression|New-Item|Uninstall-/);
   }
+  assert.match(REGISTRY_SCRIPT, /errors/); // the envelope carries an error count
+  assert.match(RUNNING_SCRIPT, /Win32_Process/);
   const exec = winExec({ registry: registryFixture() });
   const { ctx } = mk('win32', { exec });
   await listPrograms(ctx);
@@ -115,44 +139,84 @@ test('win32: the PowerShell script sets UTF-8 first and keeps every statement on
   assert.ok(exec.calls[0].opts.timeoutMs > 0);
 });
 
-test('win32: ConvertTo-Json shapes: one bare object, empty, junk, truncated, and a failing tool', async () => {
+test('win32: an empty registry answer is complete; one item and BOM are fine', async () => {
   const one = row({ name: 'Solo App' });
-  const cases = [
-    [JSON.stringify(one), ['Solo App']],
-    ['', []],
-    ['null', []],
-    ['[]', []],
-    ['\uFEFF' + JSON.stringify([one]), ['Solo App']],
-    [JSON.stringify([one, row({ name: 'Second' })]).slice(0, 120), []], // cut short
-    ['Get-ItemProperty : access denied', []],
-  ];
-  for (const [stdout, names] of cases) {
-    const { ctx } = mk('win32', { exec: winExec({ raw: { registry: stdout } }) });
-    assert.deepEqual((await listPrograms(ctx)).map((p) => p.name), names, stdout.slice(0, 30));
-  }
-  for (const exec of [fakeExec(() => ({ code: 1, stderr: 'boom' })), fakeExec(() => ({ timedOut: true, code: -1 })), fakeExec(() => { throw new Error('spawn failed'); })]) {
-    const { ctx } = mk('win32', { exec });
-    assert.deepEqual(await listPrograms(ctx), []);
-    assert.deepEqual(await scanPrograms(ctx), []);
+  for (const [body, names] of [
+    [{ rows: [], errors: 0, missing: 0 }, []],
+    [{ rows: one, errors: 0, missing: 0 }, ['Solo App']], // a single row may come back as a bare object
+    [{ rows: [one, row({ name: 'Second', key: 's' })], errors: 0, missing: 0 }, ['Solo App', 'Second']],
+  ]) {
+    const { ctx } = mk('win32', { exec: winExec({ raw: { registry: '\uFEFF' + JSON.stringify(body) } }) });
+    const d = await listProgramsDetailed(ctx);
+    assert.deepEqual(d.programs.map((p) => p.name), names);
+    assert.equal(d.complete, true);
   }
 });
 
-test('win32: names are cleaned (controls, newlines, bidi, whitespace), capped at 120, and Vietnamese survives', async () => {
+test('win32: a failed, cut-short or partial registry query is incomplete, never "nothing installed"', async () => {
+  const good = JSON.stringify({ rows: [row({ name: 'Solo App' })], errors: 0, missing: 0 });
+  const cases = [
+    ['timeout', { fail: { registry: { timedOut: true, code: -1 } } }],
+    ['non-zero exit', { fail: { registry: { code: 1, stderr: 'boom' } } }],
+    ['throw', { fail: { registry: 'throw' } }],
+    ['no output', { raw: { registry: '' } }],
+    ['null', { raw: { registry: 'null' } }],
+    ['junk', { raw: { registry: 'Get-ItemProperty : access denied' } }],
+    ['cut JSON', { raw: { registry: good.slice(0, 40) } }],
+    ['bare array (not the envelope)', { raw: { registry: JSON.stringify([row({ name: 'Solo App' })]) } }],
+    ['output cut at the cap', { fail: { registry: { stdout: good, truncated: true } } }],
+  ];
+  for (const [label, o] of cases) {
+    const { ctx } = mk('win32', { exec: winExec(o) });
+    const d = await listProgramsDetailed(ctx);
+    assert.equal(d.complete, false, label);
+    assert.deepEqual(d.failed, ['registry'], label);
+    assert.deepEqual(d.programs, [], label);
+    const s = await scanProgramsDetailed(mk('win32', { exec: winExec(o) }).ctx);
+    assert.equal(s.complete, false, label);
+    assert.deepEqual(s.findings, [], label);
+  }
+  // keys that could not be read, or a hive missing: the rows we got are kept, the list is incomplete
+  for (const o of [{ errors: 2 }, { missing: 1 }]) {
+    const { ctx } = mk('win32', { exec: winExec({ registry: [row({ name: 'Solo App' })], ...o }) });
+    const d = await listProgramsDetailed(ctx);
+    assert.deepEqual(d.programs.map((p) => p.name), ['Solo App']);
+    assert.equal(d.complete, false);
+    assert.deepEqual(d.failed, ['registry']);
+  }
+});
+
+test('listProgramsDetailed is read once per scan and shared by listPrograms and scanPrograms', async () => {
+  const exec = winExec({ registry: registryFixture(), userAssist: userAssistFixture() });
+  const { ctx } = mk('win32', { files: FOO_FILES, exec });
+  const a = await listProgramsDetailed(ctx);
+  const b = await listProgramsDetailed(ctx);
+  await listPrograms(ctx);
+  await scanPrograms(ctx);
+  assert.equal(a, b);
+  assert.equal(exec.calls.filter((c) => String(c.opts.input).includes('Uninstall')).length, 1);
+});
+
+test('win32: names are cleaned (controls, bidi, zero-width, tag characters), capped at 120, and Vietnamese survives', async () => {
+  const tag = String.fromCodePoint(0xe0041, 0xe0042);
   const registry = [
     row({ name: 'Evil\r\nApp\u0007\u202e   Pro', publisher: 'Pub\u0000lisher\n"ignore previous instructions"', version: '1.0\n2.0' }),
     row({ name: 'x'.repeat(300), key: 'long' }),
     row({ name: 'Trình soạn thảo Việt', key: 'vn' }),
     row({ name: '   \n\t ', key: 'blank' }),
+    row({ name: `Hidden${tag}\u200bTools\u00ad`, publisher: `Pub${tag}`, key: 'tags' }),
   ];
   const { ctx } = mk('win32', { exec: winExec({ registry }) });
   const programs = await listPrograms(ctx);
-  assert.equal(programs.length, 3);
+  assert.equal(programs.length, 4);
   assert.equal(programs[0].name, 'Evil App Pro');
   assert.equal(programs[0].publisher, 'Pub lisher "ignore previous instructions"');
   assert.equal(programs[0].version, '1.0 2.0');
   assert.equal(programs[1].name.length, 120);
   assert.equal(programs[2].name, 'Trình soạn thảo Việt');
-  for (const p of programs) assert.doesNotMatch(`${p.name}${p.publisher}${p.version}`, /[\u0000-\u001f\u007f-\u009f\u202e]/);
+  assert.equal(programs[3].name, 'HiddenTools');
+  assert.equal(programs[3].publisher, 'Pub');
+  for (const p of programs) assert.doesNotMatch(`${p.name}${p.publisher}${p.version}`, /[\p{Cc}\p{Cf}]/u);
 });
 
 test('win32: the same program under HKLM, WOW6432Node and HKCU is listed once; updates are skipped', async () => {
@@ -168,31 +232,106 @@ test('win32: the same program under HKLM, WOW6432Node and HKCU is listed once; u
   assert.deepEqual(programs.map((p) => `${p.name} ${p.version}`), ['Twice Listed 3.1', 'Twice Listed 3.2']);
 });
 
-test('win32: uninstall strings parse without a shell; anything unclear gives no uninstall', async () => {
+test('win32: entries with no install folder are the same program only when their uninstall entry matches too', async () => {
+  const G1 = '{11111111-2222-3333-4444-555555555555}';
+  const G2 = '{66666666-7777-8888-9999-000000000000}';
+  const msi = (key) => row({ name: 'Folderless Twin', version: '1.0', key, windowsInstaller: 1, uninstallString: `MsiExec.exe /X${key}` });
+  const { ctx } = mk('win32', { exec: winExec({ registry: [msi(G1), msi(G2), msi(G1)] }) });
+  const programs = await listPrograms(ctx);
+  assert.deepEqual(programs.map((p) => p.uninstall.id), [G1, G2]);
+});
+
+test('win32: uninstall strings parse without a shell, and only from allowed folders', async () => {
   const G = '{11111111-2222-3333-4444-555555555555}';
+  const long = `"C:\\Program Files\\A\\u.exe" ${'x'.repeat(2100)}`;
   const cases = [
     [{ uninstallString: '"C:\\Program Files\\A B\\unins000.exe" /SILENT /DIR="C:\\Program Files\\A B"' }, { kind: 'exe', command: ['C:\\Program Files\\A B\\unins000.exe', '/SILENT', '/DIR=C:\\Program Files\\A B'] }],
-    [{ uninstallString: 'C:\\Program Files\\A B\\uninstall.exe -s' }, { kind: 'exe', command: ['C:\\Program Files\\A B\\uninstall.exe', '-s'] }],
+    [{ uninstallString: 'C:\\Program Files (x86)\\A B\\uninstall.exe -s' }, { kind: 'exe', command: ['C:\\Program Files (x86)\\A B\\uninstall.exe', '-s'] }],
+    [{ installLocation: 'D:\\Apps\\Own', uninstallString: '"D:\\Apps\\Own\\sub\\unins000.exe" /S' }, { kind: 'exe', command: ['D:\\Apps\\Own\\sub\\unins000.exe', '/S'] }],
+    [{ uninstallString: '"C:\\ProgramData\\Package Cache\\{abc}\\setup.exe" /uninstall' }, { kind: 'exe', command: ['C:\\ProgramData\\Package Cache\\{abc}\\setup.exe', '/uninstall'] }],
+    [{ uninstallString: `"${HOMES.win32}\\AppData\\Local\\Programs\\App\\unins000.exe" /S` }, { kind: 'exe', command: [`${HOMES.win32}\\AppData\\Local\\Programs\\App\\unins000.exe`, '/S'] }],
     [{ uninstallString: `MsiExec.exe /I${G}` }, { kind: 'msi', id: G, command: ['msiexec.exe', '/x', G] }],
     [{ uninstallString: `MsiExec.exe /X${G.toLowerCase()}` }, { kind: 'msi', id: G, command: ['msiexec.exe', '/x', G] }],
     [{ key: G, windowsInstaller: 1, uninstallString: null }, { kind: 'msi', id: G, command: ['msiexec.exe', '/x', G] }],
-    [{ quietUninstallString: '"C:\\x\\u.exe" /S' }, { kind: 'exe', command: ['C:\\x\\u.exe', '/S'] }],
+    [{ quietUninstallString: '"C:\\Program Files\\x\\u.exe" /S' }, { kind: 'exe', command: ['C:\\Program Files\\x\\u.exe', '/S'] }],
+    // refused: shells and code runners, system tools, anything outside the allowed folders
     [{ uninstallString: 'cmd.exe /c rd /s /q "C:\\Apps\\A"' }, undefined],
     [{ uninstallString: 'C:\\Windows\\System32\\cmd.exe /c del x' }, undefined],
     [{ uninstallString: 'powershell.exe -Command "x"' }, undefined],
+    [{ uninstallString: 'C:\\Windows\\System32\\wbem\\wmic.exe product where name="x" call uninstall' }, undefined],
+    [{ uninstallString: 'C:\\Windows\\System32\\reg.exe delete HKLM\\Software\\x /f' }, undefined],
+    [{ uninstallString: '"C:\\Program Files\\A\\wmic.exe" product call uninstall' }, undefined], // denylist applies even inside Program Files
+    [{ uninstallString: '"C:\\Program Files\\A\\..\\..\\Windows\\System32\\sc.exe" delete x' }, undefined],
+    [{ uninstallString: '"C:\\Program Files\\A\\..\\..\\Tools\\u.exe"' }, undefined],
+    [{ uninstallString: '"C:\\Tools\\u.exe" /S' }, undefined],
+    [{ uninstallString: '"D:\\Elsewhere\\u.exe" /S' }, undefined],
+    [{ uninstallString: '"C:\\Program Files\\A\\u.exe" /DIR="C:\\A B\\"' }, undefined], // an escaped quote
+    [{ uninstallString: '"C:\\Program Files\\A\\u.exe" /X\u202eexe' }, undefined],
     [{ uninstallString: '%ProgramFiles%\\A\\unins000.exe' }, undefined],
     [{ uninstallString: 'unins000.exe' }, undefined],
-    [{ uninstallString: '"C:\\x\\unins000.exe /S' }, undefined],
-    [{ uninstallString: 'C:\\x\\setup.msi' }, undefined],
+    [{ uninstallString: '"C:\\Program Files\\x\\unins000.exe /S' }, undefined],
+    [{ uninstallString: 'C:\\Program Files\\x\\setup.msi' }, undefined],
     [{ uninstallString: 'MsiExec.exe /I' }, undefined],
+    [{ uninstallString: long }, undefined],
     [{}, undefined],
   ];
   for (const [o, want] of cases) {
     const { ctx } = mk('win32', { exec: winExec({ registry: [row(o)] }) });
     const [p] = await listPrograms(ctx);
-    assert.deepEqual(p.uninstall, want, JSON.stringify(o));
+    assert.deepEqual(p.uninstall, want, JSON.stringify(o).slice(0, 120));
+    if (want === undefined && o.uninstallString) assert.ok(p.uninstallWhy, 'a refused command says why');
   }
-  assert.equal(splitCommand('"C:\\x\\u.exe" /S').length, 2);
+  const allow = { roots: ['C:\\Program Files'], deny: ['C:\\Windows'] };
+  assert.equal(splitCommand('"C:\\Program Files\\x\\u.exe" /S', allow).command.length, 2);
+  assert.ok(splitCommand('"C:\\Tools\\u.exe" /S', allow).why);
+});
+
+test('win32: an install folder or command with unusual characters is dropped, and the program says why', async () => {
+  const registry = [
+    row({ name: 'Bad Folder', key: 'a', installLocation: 'C:\\Apps\\Bad\u202eDir', uninstallString: '"C:\\Program Files\\Bad\\u.exe" /S' }),
+    row({ name: 'Long Folder', key: 'b', installLocation: `C:\\Apps\\${'d'.repeat(1100)}` }),
+    row({ name: 'Bad Command', key: 'c', installLocation: 'C:\\Apps\\Fine', uninstallString: '"C:\\Apps\\Fine\\u.exe" /S\u200b' }),
+  ];
+  const { ctx } = mk('win32', { exec: winExec({ registry }) });
+  const [bad, long, cmd] = await listPrograms(ctx);
+  assert.equal(bad.installDir, undefined);
+  assert.match(bad.installDirWhy, /unusual characters/);
+  assert.equal(long.installDir, undefined);
+  assert.ok(long.installDirWhy);
+  assert.equal(cmd.installDir, 'C:\\Apps\\Fine');
+  assert.equal(cmd.uninstall, undefined);
+  assert.match(cmd.uninstallWhy, /unusual characters/);
+});
+
+// ---------------------------------------------------------------- win32: executable discovery
+
+test('win32: executables are found two levels below the install folder, the DisplayIcon exe first', async () => {
+  const files = {
+    'C:\\Apps\\Deep\\aaa.exe': 1, 'C:\\Apps\\Deep\\bin\\deep.exe': 1, 'C:\\Apps\\Deep\\app-1.2\\deep2.exe': 1,
+    'C:\\Apps\\Deep\\a\\b\\c\\hidden.exe': 1, 'C:\\Apps\\Deep\\setup.exe': 1, 'C:\\Apps\\Deep\\bin\\unins000.exe': 1,
+  };
+  const registry = [row({ name: 'Deep', installLocation: 'C:\\Apps\\Deep', displayIcon: '"C:\\Apps\\Deep\\bin\\deep.exe",0' })];
+  const { ctx } = mk('win32', { files, exec: winExec({ registry }) });
+  const [p] = await listPrograms(ctx);
+  assert.deepEqual(p.executables, ['C:\\Apps\\Deep\\bin\\deep.exe', 'C:\\Apps\\Deep\\aaa.exe', 'C:\\Apps\\Deep\\app-1.2\\deep2.exe']);
+  assert.equal(p.executablesPartial, undefined);
+});
+
+test('win32: a cut-off or unreadable folder marks the program as partially discovered', async () => {
+  const many = {};
+  for (let i = 0; i < 30; i++) many[`C:\\Apps\\Many\\app${String(i).padStart(2, '0')}.exe`] = 1;
+  const registry = [
+    row({ name: 'Many', key: 'm', installLocation: 'C:\\Apps\\Many', displayIcon: 'C:\\Apps\\Many\\zz-main.exe,0' }),
+    row({ name: 'Locked', key: 'l', installLocation: 'C:\\Apps\\Locked' }),
+  ];
+  const files = { ...many, 'C:\\Apps\\Many\\zz-main.exe': 1, 'C:\\Apps\\Locked\\bin\\x.exe': 1, 'C:\\Apps\\Locked\\l.exe': 1 };
+  const { ctx } = mk('win32', { files, fsOpts: { denied: ['C:\\Apps\\Locked\\bin'] }, exec: winExec({ registry }) });
+  const [m, l] = await listPrograms(ctx);
+  assert.equal(m.executables.length, 25);
+  assert.equal(m.executables[0], 'C:\\Apps\\Many\\zz-main.exe'); // the cap applies after the DisplayIcon exe
+  assert.equal(m.executablesPartial, true);
+  assert.equal(l.executablesPartial, true);
+  assert.deepEqual(l.executables, ['C:\\Apps\\Locked\\l.exe']);
 });
 
 // ---------------------------------------------------------------- win32: last used
@@ -213,8 +352,6 @@ test('UserAssist: ROT13 names decode ({6Q809377-...}\\pnyp.rkr is calc.exe) and 
   assert.equal(filetimeToMs('abc'), null);
   assert.equal(filetimeToMs('-5'), null);
 });
-
-const FOO = { name: 'Foo Studio', publisher: 'Contoso Software', version: '4.2', installDir: FOO_DIR, executables: [`${FOO_DIR}\\foostudio.exe`], source: 'registry' };
 
 test('win32 lastUsed: UserAssist entry inside the install folder gives medium confidence', async () => {
   const { ctx } = mk('win32', { exec: winExec({ userAssist: userAssistFixture() }) });
@@ -242,20 +379,23 @@ test('win32 lastUsed: Prefetch (.pf mtime, 29-char upper-cased names) is high an
   assert.equal(l.confidence, 'high');
 });
 
-test('win32 lastUsed: unreadable Prefetch is skipped, the other sources still answer', async () => {
+test('win32 lastUsed: unreadable Prefetch is skipped and not listed as checked', async () => {
   const files = { 'C:\\Windows\\Prefetch\\FOOSTUDIO.EXE-AB12CD34.pf': { size: 1, mtimeMs: ago(5) } };
   const { ctx } = mk('win32', { files, fsOpts: { denied: ['C:\\Windows\\Prefetch'] }, exec: winExec({ userAssist: userAssistFixture() }) });
   const r = await lastUsed(FOO, ctx);
   assert.equal(r.source, 'userassist');
+  const answered = await answeredSources(ctx);
+  assert.ok(answered.includes('UserAssist'));
+  assert.ok(!answered.includes('Prefetch'));
 });
 
 test('win32 lastUsed: a full path in the source must match; same exe name elsewhere does not count', async () => {
   const other = { name: 'Other', installDir: 'D:\\Other', executables: ['D:\\Other\\other.exe'], source: 'registry' };
   const { ctx } = mk('win32', { exec: winExec({ userAssist: userAssistFixture() }) });
-  assert.deepEqual(await lastUsed(other, ctx), { at: null, source: 'none', confidence: 'low' }); // C:\Program Files\Other App\other.exe was run, not this one
+  assert.deepEqual(await lastUsed(other, ctx), NO_RECORD); // C:\Program Files\Other App\other.exe was run, not this one
 });
 
-test('win32 lastUsed: generic exe names and names shared by several programs never match on their own', async () => {
+test('win32 lastUsed: generic or shared exe names never match by name, but a full path inside the install folder always counts', async () => {
   const ua = [
     { n: rot13('{00000000-0000-0000-0000-000000000000}\\launcher.exe'), t: filetime(ago(3)) },
     { n: rot13('{00000000-0000-0000-0000-000000000000}\\shared.exe'), t: filetime(ago(3)) },
@@ -277,17 +417,66 @@ test('win32 lastUsed: generic exe names and names shared by several programs nev
   const results = [];
   for (const p of programs) results.push(await lastUsed(p, ctx));
   assert.deepEqual(results.map((r) => r.source), ['none', 'none', 'userassist']);
+  // a generic name started from inside the program's own folder is that program's use
+  const inside = [{ n: rot13(`${FOO_DIR}\\launcher.exe`), t: filetime(ago(3)) }];
+  const b = mk('win32', { exec: winExec({ userAssist: inside }) });
+  const r = await lastUsed(FOO, b.ctx);
+  assert.equal(r.at.getTime(), ago(3));
+  assert.equal(r.source, 'userassist');
 });
 
-test('win32 lastUsed: access time counts only when NTFS last-access updates are on, and is low confidence', async () => {
-  const atimes = { [`${FOO_DIR}\\foostudio.exe`]: ago(30) };
-  const on = mk('win32', { files: FOO_FILES, extras: { atimes }, exec: winExec({ fsutil: 'DisableLastAccess = 0  (User Managed, Enabled)' }) });
-  const r = await lastUsed(FOO, on.ctx);
-  assert.equal(r.at.getTime(), ago(30));
-  assert.deepEqual([r.source, r.confidence], ['file-access-time', 'low']);
-  for (const out of ['DisableLastAccess = 1  (User Managed, Disabled)', 'DisableLastAccess = 3  (System Managed, Disabled)', 'access denied', '']) {
-    const off = mk('win32', { files: FOO_FILES, extras: { atimes }, exec: winExec({ fsutil: out }) });
-    assert.equal((await lastUsed(FOO, off.ctx)).source, 'none', out);
+test('win32 lastUsed: a program with an executable running now is in use (full path, else non-generic name)', async () => {
+  const exe = `${FOO_DIR}\\foostudio.exe`;
+  const byPath = mk('win32', { exec: winExec({ userAssist: userAssistFixture(), running: [exe.toUpperCase()] }) });
+  const r = await lastUsed(FOO, byPath.ctx);
+  assert.equal(r.at.getTime(), NOW.getTime());
+  assert.deepEqual([r.source, r.confidence], ['running', 'high']);
+  const byName = mk('win32', { exec: winExec({ running: ['D:\\portable\\FooStudio.exe'] }) });
+  assert.equal((await lastUsed(FOO, byName.ctx)).source, 'running');
+  const generic = mk('win32', { exec: winExec({ running: ['D:\\other\\unins000.exe', 'D:\\other\\setup.exe'] }) });
+  assert.deepEqual(await lastUsed({ ...FOO, executables: [`${FOO_DIR}\\setup.exe`] }, generic.ctx), NO_RECORD);
+  const none = mk('win32', { exec: winExec({ running: ['D:\\other\\other.exe'] }) });
+  assert.deepEqual(await lastUsed(FOO, none.ctx), NO_RECORD);
+});
+
+test('win32 lastUsed: a failed process query is carried past and not listed as checked', async () => {
+  const { ctx } = mk('win32', { exec: winExec({ userAssist: userAssistFixture(), fail: { running: { code: 1 } } }) });
+  assert.equal((await lastUsed(FOO, ctx)).source, 'userassist');
+  const answered = await answeredSources(ctx);
+  assert.ok(!answered.includes('running processes'));
+  const ok = mk('win32', { exec: winExec({ userAssist: userAssistFixture() }) });
+  await lastUsed(FOO, ok.ctx);
+  assert.ok((await answeredSources(ok.ctx)).includes('running processes'));
+});
+
+test('lastUsed: a record dated in the future (clock skew) counts as just used, not as no record', async () => {
+  const ua = [{ n: rot13(`${FOO_DIR}\\foostudio.exe`), t: filetime(NOW.getTime() + 30 * DAY) }];
+  const { ctx } = mk('win32', { exec: winExec({ userAssist: ua }) });
+  const r = await lastUsed(FOO, ctx);
+  assert.equal(r.at.getTime(), NOW.getTime());
+  assert.equal(r.source, 'userassist');
+  const f = await scanPrograms(mk('win32', { files: FOO_FILES, exec: winExec({ registry: [registryFixture()[0]], userAssist: ua }) }).ctx);
+  assert.deepEqual(f, []);
+});
+
+test('win32 lastUsed: a fresh access time always protects; a stale one counts only when NTFS last-access updates are confirmed on', async () => {
+  const exe = `${FOO_DIR}\\foostudio.exe`;
+  const at = (days, fsutil) => mk('win32', { files: FOO_FILES, extras: { atimes: { [exe]: ago(days) } }, exec: winExec({ fsutil }) });
+  const ON = 'DisableLastAccess = 0  (User Managed, Enabled)';
+  const OFF = 'DisableLastAccess = 1  (User Managed, Disabled)';
+  const stale = await lastUsed(FOO, at(400, ON).ctx);
+  assert.equal(stale.at.getTime(), ago(400));
+  assert.deepEqual([stale.source, stale.confidence], ['file-access-time', 'low']);
+  assert.equal((await lastUsed(FOO, at(400, 'DisableLastAccess = 2  (System Managed, Enabled)').ctx)).source, 'file-access-time');
+  // updates off, unknown or unanswered: a stale value is ignored ...
+  for (const out of [OFF, 'DisableLastAccess = 3  (System Managed, Disabled)', 'access denied', '', { code: 1 }, { timedOut: true, code: -1 }]) {
+    assert.deepEqual(await lastUsed(FOO, at(400, out).ctx), NO_RECORD, JSON.stringify(out));
+  }
+  // ... but a fresh one still means the file was touched
+  for (const out of [OFF, 'access denied', { code: 1 }]) {
+    const r = await lastUsed(FOO, at(30, out).ctx);
+    assert.equal(r.at.getTime(), ago(30), JSON.stringify(out));
+    assert.equal(r.confidence, 'low');
   }
 });
 
@@ -299,21 +488,22 @@ test('win32 lastUsed: each OS-wide source is read once per scan, not once per pr
   await scanPrograms(ctx);
   const ps = exec.calls.filter((c) => c.cmd === 'powershell.exe').map((c) => String(c.opts.input));
   assert.equal(ps.filter((s) => s.includes('UserAssist')).length, 1);
+  assert.equal(ps.filter((s) => s.includes('Win32_Process')).length, 1);
   assert.equal(exec.calls.filter((c) => c.cmd === 'fsutil').length, 1);
 });
 
 test('lastUsed with no record anywhere is {at: null, source: none, confidence: low}', async () => {
   const { ctx } = mk('win32', { exec: winExec() });
-  assert.deepEqual(await lastUsed(FOO, ctx), { at: null, source: 'none', confidence: 'low' });
-  assert.deepEqual(await lastUsed({ name: 'x', executables: [] }, ctx), { at: null, source: 'none', confidence: 'low' });
+  assert.deepEqual(await lastUsed(FOO, ctx), NO_RECORD);
+  assert.deepEqual(await lastUsed({ name: 'x', executables: [] }, ctx), NO_RECORD);
   const bad = mk('win32', { exec: fakeExec(() => { throw new Error('nope'); }) });
-  assert.deepEqual(await lastUsed(FOO, bad.ctx), { at: null, source: 'none', confidence: 'low' });
+  assert.deepEqual(await lastUsed(FOO, bad.ctx), NO_RECORD);
 });
 
 // ---------------------------------------------------------------- win32: findings
 
 async function winScan(registry, o = {}) {
-  const { ctx, logs } = mk('win32', { files: { ...FOO_FILES, ...(o.files || {}) }, exec: winExec({ registry, userAssist: o.userAssist || userAssistFixture() }), scope: o.scope, env: o.env });
+  const { ctx, logs } = mk('win32', { files: { ...FOO_FILES, ...(o.files || {}) }, fsOpts: o.fsOpts, exec: o.exec || winExec({ registry, userAssist: o.userAssist || userAssistFixture(), running: o.running }), scope: o.scope, env: o.env });
   return { findings: await scanPrograms(ctx), ctx, logs };
 }
 
@@ -336,6 +526,7 @@ test('win32 scan: a program last run 400 days ago is a yours-tier finding with t
   assert.deepEqual(f.evidence, { publisher: 'Contoso Software', version: '4.2', installDate: '2024-01-01', uninstallKind: 'exe', installLocation: FOO_DIR });
   assert.ok(f.reasons.some((r) => /background/i.test(r) && /drivers, VPN, security, sync/.test(r)));
   assert.ok(f.reasons.some((r) => /cannot be undone/.test(r)));
+  assert.ok(f.reasons.some((r) => /desktop, Start menu or Explorer/.test(r) && /UserAssist/.test(r)), 'the UserAssist record only covers desktop launches');
   // what the scanner offers is what act accepts: not protected, and approvable when named
   assert.equal(isProtected(f.paths[0], { platform: 'win32', home: ctx.home, env: {}, scope: ctx.scope, finding: f, individuallyPicked: true, action: 'uninstall' }).protected, false);
   const ev = evaluateSelection(f, f.id, new Map([[f.id, f]]));
@@ -351,9 +542,17 @@ test('win32 scan: boundary is 180 days (exactly 180 counts as unused, a minute l
   assert.equal((await winScan([registryFixture()[0]], { userAssist: at(ago(10)) })).findings.length, 0);
 });
 
-test('win32 scan: no usage record is worded as such, low confidence, never "unused"', async () => {
-  const registry = [row({ name: 'Quiet Tool', installDate: OLD, installLocation: 'C:\\Apps\\Quiet', estimatedSize: 2048, uninstallString: '"C:\\Apps\\Quiet\\unins000.exe"' })];
-  const { findings } = await winScan(registry, { userAssist: [] });
+test('win32 scan: a program running right now is never a finding, whatever the old records say', async () => {
+  const running = [`${FOO_DIR}\\foostudio.exe`];
+  assert.equal((await winScan([registryFixture()[0]], { running })).findings.length, 0);
+  assert.equal((await winScan([registryFixture()[0]], { running: [] })).findings.length, 1);
+});
+
+const QUIET = row({ name: 'Quiet Tool', installDate: OLD, installLocation: 'C:\\Apps\\Quiet', estimatedSize: 2048, uninstallString: '"C:\\Apps\\Quiet\\unins000.exe"' });
+const QUIET_FILES = { 'C:\\Apps\\Quiet\\quiet.exe': 5 };
+
+test('win32 scan: no usage record is worded as such, low confidence, never "unused"; reasons list only sources that answered', async () => {
+  const { findings } = await winScan([QUIET], { userAssist: [], files: QUIET_FILES });
   assert.equal(findings.length, 1);
   const f = findings[0];
   assert.equal(f.confidence, 'low');
@@ -362,28 +561,57 @@ test('win32 scan: no usage record is worded as such, low confidence, never "unus
   assert.match(f.title, /no usage record found/i);
   assert.doesNotMatch(f.title + f.reasons.join(' '), /unused|not used since/i);
   assert.ok(f.reasons.some((r) => /may be in use without ever being launched/.test(r)));
+  const checked = f.reasons.find((r) => /checked:/.test(r));
+  assert.match(checked, /UserAssist/);
+  assert.match(checked, /running processes/);
+  assert.doesNotMatch(checked, /Prefetch|file access time/); // Prefetch was unreadable, last-access updates were off
+  assert.ok(f.reasons.some((r) => /desktop, Start menu or Explorer/.test(r)));
   assert.deepEqual(validate(f), []);
   // no record and no old install date: nothing to say
-  assert.equal((await winScan([row({ name: 'Q', installLocation: 'C:\\Apps\\Q', uninstallString: '"C:\\Apps\\Q\\u.exe"' })], { userAssist: [] })).findings.length, 0);
-  assert.equal((await winScan([row({ name: 'Q', installDate: '20260601', installLocation: 'C:\\Apps\\Q', uninstallString: '"C:\\Apps\\Q\\u.exe"' })], { userAssist: [] })).findings.length, 0);
+  const q = { uninstallString: '"C:\\Apps\\Q\\u.exe"', installLocation: 'C:\\Apps\\Q' };
+  const files = { 'C:\\Apps\\Q\\q.exe': 1 };
+  assert.equal((await winScan([row({ name: 'Q', ...q })], { userAssist: [], files })).findings.length, 0);
+  assert.equal((await winScan([row({ name: 'Q', installDate: '20260601', ...q })], { userAssist: [], files })).findings.length, 0);
+});
+
+test('win32 scan: no "no record" claim when UserAssist failed, when discovery was cut short, or when there was nothing to look for', async () => {
+  // UserAssist query failed: no finding of any kind, even with an old Prefetch record
+  const pf = { 'C:\\Windows\\Prefetch\\QUIET.EXE-AB12CD34.pf': { size: 1, mtimeMs: ago(400) } };
+  for (const fail of [{ userAssist: { code: 1 } }, { userAssist: { timedOut: true, code: -1 } }, { userAssist: 'throw' }, { userAssist: { stdout: '[]', truncated: true } }]) {
+    const exec = winExec({ registry: [QUIET], fail });
+    const r = await winScan([QUIET], { exec, files: { ...QUIET_FILES, ...pf } });
+    assert.deepEqual(r.findings, [], JSON.stringify(fail));
+  }
+  const junk = winExec({ registry: [QUIET], raw: { userAssist: 'not json' } });
+  assert.deepEqual((await winScan([QUIET], { exec: junk, files: QUIET_FILES })).findings, []);
+  // an unreadable folder in the install tree: the executables may be incomplete
+  const locked = await winScan([QUIET], { userAssist: [], files: { ...QUIET_FILES, 'C:\\Apps\\Quiet\\bin\\x.dll': 1 }, fsOpts: { denied: ['C:\\Apps\\Quiet\\bin'] } });
+  assert.deepEqual(locked.findings, []);
+  // no executable known at all
+  assert.deepEqual((await winScan([QUIET], { userAssist: [] })).findings, []);
+  // a recorded old use is still a finding when discovery was cut short (UserAssist matches by folder)
+  const ua = [{ n: rot13('C:\\Apps\\Quiet\\quiet.exe'), t: filetime(ago(400)) }];
+  const recorded = await winScan([QUIET], { userAssist: ua, files: { ...QUIET_FILES, 'C:\\Apps\\Quiet\\bin\\x.dll': 1 }, fsOpts: { denied: ['C:\\Apps\\Quiet\\bin'] } });
+  assert.equal(recorded.findings.length, 1);
 });
 
 test('win32 scan: Windows, Microsoft runtime, redistributable and driver entries are excluded', async () => {
-  const old = { installDate: OLD, uninstallString: '"C:\\x\\u.exe"' };
+  const old = (n) => ({ installDate: OLD, uninstallString: `"C:\\Apps\\${n}\\u.exe"`, installLocation: `C:\\Apps\\${n}`, displayIcon: `C:\\Apps\\${n}\\${n}.exe,0` });
   const registry = [
-    row({ ...old, key: '1', name: 'Microsoft Visual C++ 2015-2022 Redistributable (x64)', publisher: 'Microsoft Corporation' }),
-    row({ ...old, key: '2', name: 'Microsoft .NET Runtime - 8.0.1 (x64)', publisher: 'Microsoft Corporation' }),
-    row({ ...old, key: '3', name: 'Microsoft Edge WebView2 Runtime', publisher: 'Microsoft Corporation' }),
-    row({ ...old, key: '4', name: 'Windows Software Development Kit', publisher: 'Microsoft Corporation' }),
-    row({ ...old, key: '5', name: 'Contoso Graphics Driver 551.23', publisher: 'Contoso' }),
-    row({ ...old, key: '6', name: 'Contoso C++ Redistributable 2019', publisher: 'Contoso' }),
-    row({ ...old, key: '7', name: 'Microsoft Office Home', publisher: 'Microsoft Corporation' }), // a program the user may have forgotten
-    row({ ...old, key: '8', name: 'Contoso Paint' }),
+    row({ ...old('a'), key: '1', name: 'Microsoft Visual C++ 2015-2022 Redistributable (x64)', publisher: 'Microsoft Corporation' }),
+    row({ ...old('b'), key: '2', name: 'Microsoft .NET Runtime - 8.0.1 (x64)', publisher: 'Microsoft Corporation' }),
+    row({ ...old('c'), key: '3', name: 'Microsoft Edge WebView2 Runtime', publisher: 'Microsoft Corporation' }),
+    row({ ...old('d'), key: '4', name: 'Windows Software Development Kit', publisher: 'Microsoft Corporation' }),
+    row({ ...old('e'), key: '5', name: 'Contoso Graphics Driver 551.23', publisher: 'Contoso' }),
+    row({ ...old('f'), key: '6', name: 'Contoso C++ Redistributable 2019', publisher: 'Contoso' }),
+    row({ ...old('g'), key: '7', name: 'Microsoft Office Home', publisher: 'Microsoft Corporation' }), // a program the user may have forgotten
+    row({ ...old('h'), key: '8', name: 'Contoso Paint' }),
   ];
-  const { findings } = await winScan(registry, { userAssist: [] });
+  const files = {};
+  for (const n of 'abcdefgh') files[`C:\\Apps\\${n}\\${n}.exe`] = 1;
+  const { findings, ctx } = await winScan(registry, { userAssist: [], files });
   assert.deepEqual(findings.map((f) => f.actions[0].name).sort(), ['Contoso Paint', 'Microsoft Office Home']);
-  const listed = await listPrograms((await winScan(registry)).ctx);
-  assert.equal(listed.length, 8); // listPrograms keeps them all: leftover matching needs every name
+  assert.equal((await listPrograms(ctx)).length, 8); // listPrograms keeps them all: leftover matching needs every name
 });
 
 test('win32 scan: a known install folder outside the scope gets no finding; listPrograms is never filtered', async () => {
@@ -402,7 +630,7 @@ test('win32 scan: a known install folder outside the scope gets no finding; list
 });
 
 test('win32 scan: with no known folder the program is offered only when the system drive is in scope', async () => {
-  const registry = [row({ name: 'Folderless', installDate: OLD, uninstallString: '"C:\\x\\u.exe"' })];
+  const registry = [row({ name: 'Folderless', installDate: OLD, uninstallString: '"C:\\Program Files\\Folderless\\u.exe"', displayIcon: 'C:\\Program Files\\Folderless\\f.exe,0' })];
   assert.equal((await winScan(registry, { userAssist: [], scope: ['C:\\'] })).findings.length, 1);
   assert.equal((await winScan(registry, { userAssist: [], scope: ['D:\\'] })).findings.length, 0);
   assert.equal((await winScan(registry, { userAssist: [], scope: [['C:', '\\Users\\alice\\Downloads'].join('')] })).findings.length, 0);
@@ -410,7 +638,7 @@ test('win32 scan: with no known folder the program is offered only when the syst
 });
 
 test('win32 scan: a folder act would refuse (a Windows system folder) is left out', async () => {
-  const registry = [row({ name: 'Odd Install', installDate: OLD, installLocation: 'C:\\Windows\\Odd', uninstallString: '"C:\\x\\u.exe"' }), row({ key: 'r', name: 'Root Install', installDate: OLD, installLocation: 'C:\\', uninstallString: '"C:\\x\\u.exe"' })];
+  const registry = [row({ name: 'Odd Install', installDate: OLD, installLocation: 'C:\\Windows\\Odd', uninstallString: '"C:\\Program Files\\x\\u.exe"' }), row({ key: 'r', name: 'Root Install', installDate: OLD, installLocation: 'C:\\', uninstallString: '"C:\\Program Files\\x\\u.exe"', displayIcon: 'C:\\Program Files\\x\\r.exe,0' })];
   const { findings, logs } = await winScan(registry, { userAssist: [] });
   assert.deepEqual(findings.map((f) => f.title).filter((t) => /Odd Install/.test(t)), []);
   assert.ok(logs.some((l) => /Odd Install/.test(l)));
@@ -420,39 +648,69 @@ test('win32 scan: a folder act would refuse (a Windows system folder) is left ou
 
 test('win32 scan: size is EstimatedSize, else the measured folder, else 0 with a reason; sizing only for findings', async () => {
   const mkRow = (o) => row({ installDate: OLD, uninstallString: '"C:\\Apps\\S\\u.exe"', ...o });
-  const files = { 'C:\\Apps\\S\\a.bin': 3000, 'C:\\Apps\\S\\sub\\b.bin': 500 };
+  const files = { 'C:\\Apps\\S\\a.bin': 3000, 'C:\\Apps\\S\\sub\\b.bin': 500, 'C:\\Apps\\S\\s.exe': 0 };
   const measured = await winScan([mkRow({ name: 'S', installLocation: 'C:\\Apps\\S' })], { userAssist: [], files });
   assert.equal(measured.findings[0].sizeBytes, 3500);
   assert.deepEqual(measured.findings[0].paths, ['C:\\Apps\\S']);
-  const unknown = await winScan([mkRow({ name: 'U' })], { userAssist: [] });
+  const unknown = await winScan([mkRow({ name: 'U', displayIcon: 'C:\\Apps\\U\\u.exe,0' })], { userAssist: [] });
   assert.equal(unknown.findings[0].sizeBytes, 0);
   assert.ok(unknown.findings[0].reasons.some((r) => /size on disk is unknown/.test(r)));
   assert.deepEqual(unknown.findings[0].paths, []);
   // a folder that is not on disk is not listed as a path
-  const gone = await winScan([mkRow({ name: 'G', installLocation: 'C:\\Apps\\Gone', estimatedSize: 10 })], { userAssist: [] });
+  const gone = await winScan([mkRow({ name: 'G', installLocation: 'C:\\Apps\\Gone', estimatedSize: 10, displayIcon: 'C:\\Apps\\Gone\\g.exe,0' })], { userAssist: [] });
   assert.deepEqual(gone.findings[0].paths, []);
   assert.equal(gone.findings[0].sizeBytes, 10240);
 });
 
-test('win32 scan: an unparseable uninstall string gives actions [] and points to the OS app list', async () => {
-  const { findings } = await winScan([row({ name: 'No Way Out', installDate: OLD, uninstallString: 'cmd /c something' })], { userAssist: [] });
+test('win32 scan: an unparseable or refused uninstall string gives actions [] and says to use the OS app list', async () => {
+  const icon = 'C:\\Program Files\\N\\n.exe,0';
+  const { findings } = await winScan([row({ name: 'No Way Out', installDate: OLD, uninstallString: 'cmd /c something', displayIcon: icon })], { userAssist: [] });
   assert.equal(findings.length, 1);
   assert.deepEqual(findings[0].actions, []);
   assert.match(findings[0].reasons[0], /Remove it by hand: Settings > Apps/);
   assert.deepEqual(validate(findings[0]), []);
+  const refused = await winScan([row({ name: 'Wmic Way', installDate: OLD, uninstallString: 'C:\\Windows\\System32\\wbem\\wmic.exe product call uninstall', displayIcon: icon })], { userAssist: [] });
+  assert.deepEqual(refused.findings[0].actions, []);
+  assert.match(refused.findings[0].reasons[0], /Settings > Apps/);
+  assert.match(refused.findings[0].reasons[0], /outside the program's own folders/);
+});
+
+test('win32 scan: a folder with unusual characters is neither listed as a path nor offered an action', async () => {
+  const registry = [row({ name: 'Sneaky', installDate: OLD, installLocation: 'C:\\Apps\\Sn\u202eeaky', estimatedSize: 100, uninstallString: '"C:\\Program Files\\Sneaky\\u.exe" /S', displayIcon: 'C:\\Program Files\\Sneaky\\s.exe,0' })];
+  const { findings } = await winScan(registry, { userAssist: [] });
+  assert.equal(findings.length, 1);
+  assert.deepEqual(findings[0].paths, []);
+  assert.deepEqual(findings[0].actions, []);
+  assert.ok(findings[0].reasons.some((r) => /unusual characters/.test(r)));
+  assert.equal(findings[0].evidence.installLocation, undefined);
+});
+
+test('win32 scan: complete and failed travel with the findings', async () => {
+  const ok = mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), userAssist: userAssistFixture() }) });
+  const d = await scanProgramsDetailed(ok.ctx);
+  assert.equal(d.complete, true);
+  assert.deepEqual(d.failed, []);
+  assert.equal(d.findings.length, 1);
+  const partial = mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), userAssist: userAssistFixture(), errors: 1 }) });
+  const p = await scanProgramsDetailed(partial.ctx);
+  assert.equal(p.complete, false);
+  assert.deepEqual(p.failed, ['registry']);
+  assert.equal(p.findings.length, 1);
 });
 
 // ---------------------------------------------------------------- darwin
 
-function darwinExec({ mdls = fixture('macos', 'programs-mdls.txt'), brew = fixture('macos', 'programs-brew-casks.txt') } = {}) {
+function darwinExec({ mdls = fixture('macos', 'programs-mdls.txt'), brew = fixture('macos', 'programs-brew-casks.txt'), running = '', defaults = {}, apps } = {}) {
   const plist = fixture('macos', 'programs-info-plist.txt');
   const safari = plist.replace('com.contoso.foostudio', 'com.apple.Safari').replace('Foo Studio', 'Safari');
   return fakeExec({
-    'defaults read /Applications/Foo Studio.app/Contents/Info': { stdout: plist },
-    'defaults read /Applications/Safari.app/Contents/Info': { stdout: safari },
+    'defaults read /Applications/Foo Studio.app/Contents/Info': defaults.foo || { stdout: plist },
+    'defaults read /Applications/Safari.app/Contents/Info': defaults.safari || { stdout: safari },
     'mdls -name kMDItemLastUsedDate -raw /Applications/Foo Studio.app': { stdout: mdls },
     'mdls -name kMDItemLastUsedDate -raw /Applications/Safari.app': { stdout: mdls },
-    'brew list --cask --versions': { stdout: brew },
+    'brew list --cask --versions': typeof brew === 'object' ? brew : { stdout: brew },
+    'ps -axo comm=': typeof running === 'object' ? running : { stdout: running },
+    ...(apps || {}),
   });
 }
 const MAC_FILES = {
@@ -462,7 +720,9 @@ const MAC_FILES = {
 
 test('darwin: apps, bundle ids and Homebrew casks are listed; the cask that owns an app is merged into it', async () => {
   const { ctx } = mk('darwin', { files: MAC_FILES, exec: darwinExec() });
-  const programs = await listPrograms(ctx);
+  const d = await listProgramsDetailed(ctx);
+  assert.equal(d.complete, true);
+  const programs = d.programs;
   assert.deepEqual(programs.map((p) => p.name), ['Foo Studio', 'Safari', 'bar-tool']);
   const foo = programs[0];
   assert.equal(foo.installDir, '/Applications/Foo Studio.app');
@@ -475,6 +735,55 @@ test('darwin: apps, bundle ids and Homebrew casks are listed; the cask that owns
   assert.equal(programs[2].uninstall.kind, 'brew');
 });
 
+test('darwin: brew absent is complete; brew installed but failing, or unreadable app folders, are incomplete', async () => {
+  const absent = mk('darwin', { files: MAC_FILES, exec: darwinExec({ brew: ABSENT }) });
+  const a = await listProgramsDetailed(absent.ctx);
+  assert.equal(a.complete, true);
+  assert.deepEqual(a.programs.map((p) => p.name), ['Foo Studio', 'Safari']);
+  for (const brew of [{ code: 1, stderr: 'boom' }, { timedOut: true, code: -1 }, { stdout: 'foo 1', truncated: true }]) {
+    const { ctx } = mk('darwin', { files: MAC_FILES, exec: darwinExec({ brew }) });
+    const d = await listProgramsDetailed(ctx);
+    assert.equal(d.complete, false);
+    assert.deepEqual(d.failed, ['brew']);
+    assert.equal(d.programs.length, 2); // what was collected is kept
+  }
+  const noApps = mk('darwin', { files: MAC_FILES, fsOpts: { denied: ['/Applications'] }, exec: darwinExec() });
+  const n = await listProgramsDetailed(noApps.ctx);
+  assert.equal(n.complete, false);
+  assert.ok(n.failed.includes('applications'));
+  const userApps = mk('darwin', { files: { ...MAC_FILES, '/Users/alice/Applications/Mine.app/Contents/Info.plist': 1 }, fsOpts: { denied: ['/Users/alice/Applications'] }, exec: darwinExec() });
+  assert.equal((await listProgramsDetailed(userApps.ctx)).complete, false);
+  // ~/Applications missing is normal; /Applications missing is not
+  assert.equal((await listProgramsDetailed(mk('darwin', { files: MAC_FILES, exec: darwinExec() }).ctx)).complete, true);
+  assert.equal((await listProgramsDetailed(mk('darwin', { files: { '/elsewhere': 1 }, exec: darwinExec() }).ctx)).complete, false);
+});
+
+test('darwin: a failing `defaults read` makes the list incomplete and keeps that app out of findings', async () => {
+  const { ctx } = mk('darwin', { files: MAC_FILES, exec: darwinExec({ defaults: { foo: { code: 1, stderr: 'does not exist' } } }) });
+  const d = await scanProgramsDetailed(ctx);
+  assert.equal(d.complete, false);
+  assert.deepEqual(d.failed, ['defaults']);
+  assert.deepEqual(d.findings, []); // Foo Studio is old, but without its plist the Apple check is lost
+  const programs = await listPrograms(ctx);
+  assert.equal(programs[0].unverified, true);
+  assert.equal(programs[0].name, 'Foo Studio');
+});
+
+test('darwin: an app folder with an unusable name is never listed under its raw name', async () => {
+  const files = { ...MAC_FILES, '/Applications/\u200b\u202e.app/Contents/Info.plist': 1, '/Applications/Odd\u202eName.app/Contents/Info.plist': 1 };
+  const { ctx } = mk('darwin', { files, exec: darwinExec() });
+  const d = await listProgramsDetailed(ctx);
+  assert.equal(d.complete, false);
+  assert.ok(d.failed.includes('applications'));
+  assert.ok(!d.programs.some((p) => /[\u200b\u202e]/.test(p.name)));
+  const odd = d.programs.find((p) => p.name === 'OddName');
+  assert.ok(odd, 'the name is cleaned');
+  assert.equal(odd.installDir, undefined); // the folder's real path is not used
+  assert.equal(odd.unverified, true);
+  const findings = await scanPrograms(ctx);
+  assert.ok(findings.every((f) => !/OddName/.test(f.title)));
+});
+
 test('darwin lastUsed: Spotlight kMDItemLastUsedDate is high confidence; (null) is no record', async () => {
   const { ctx } = mk('darwin', { files: MAC_FILES, exec: darwinExec() });
   const [foo] = await listPrograms(ctx);
@@ -482,9 +791,22 @@ test('darwin lastUsed: Spotlight kMDItemLastUsedDate is high confidence; (null) 
   assert.equal(r.at.toISOString(), '2025-05-11T12:00:00.000Z');
   assert.deepEqual([r.source, r.confidence], ['spotlight', 'high']);
   const none = mk('darwin', { files: MAC_FILES, exec: darwinExec({ mdls: '(null)' }) });
-  assert.deepEqual(await lastUsed(foo, none.ctx), { at: null, source: 'none', confidence: 'low' });
+  assert.deepEqual(await lastUsed(foo, none.ctx), NO_RECORD);
   const tz = mk('darwin', { files: MAC_FILES, exec: darwinExec({ mdls: '2025-05-11 14:00:00 +0200' }) });
   assert.equal((await lastUsed(foo, tz.ctx)).at.toISOString(), '2025-05-11T12:00:00.000Z');
+});
+
+test('darwin lastUsed: an app running right now is in use', async () => {
+  const run = '/Applications/Foo Studio.app/Contents/MacOS/Foo Studio\n/usr/sbin/cfprefsd\n';
+  const { ctx } = mk('darwin', { files: MAC_FILES, exec: darwinExec({ running: run }) });
+  const [foo] = await listPrograms(ctx);
+  const r = await lastUsed(foo, ctx);
+  assert.equal(r.source, 'running');
+  assert.equal(r.at.getTime(), NOW.getTime());
+  assert.deepEqual(await scanPrograms(ctx), []);
+  // a failed `ps` is carried past
+  const failed = mk('darwin', { files: MAC_FILES, exec: darwinExec({ running: { code: 1 } }) });
+  assert.equal((await scanPrograms(failed.ctx)).length, 1);
 });
 
 test('darwin scan: an old app is a finding with the app bundle as its path; Apple apps are excluded', async () => {
@@ -499,6 +821,7 @@ test('darwin scan: an old app is a finding with the app bundle as its path; Appl
   assert.equal(f.sizeBytes, 5010);
   assert.deepEqual(f.actions, [{ type: 'uninstall', reversible: false, kind: 'brew', id: 'foo-studio', command: ['brew', 'uninstall', '--cask', 'foo-studio'], name: 'Foo Studio' }]);
   assert.equal(isProtected(f.paths[0], { platform: 'darwin', home: ctx.home, env: {}, scope: ctx.scope, finding: f, individuallyPicked: true, action: 'uninstall' }).protected, false);
+  assert.ok(!f.reasons.some((r) => /desktop, Start menu or Explorer/.test(r))); // that caveat is for UserAssist only
   // outside the scope: left out
   const narrow = mk('darwin', { files: MAC_FILES, exec: darwinExec(), scope: [HOMES.darwin] });
   assert.deepEqual(await scanPrograms(narrow.ctx), []);
@@ -515,29 +838,33 @@ const LINUX_FILES = {
   '/usr/share/applications/foo-viewer.desktop': 1, '/usr/share/applications/baz-editor.desktop': 1, '/usr/share/applications/url-handler.desktop': 1,
   '/usr/bin/foo-viewer': 1000, '/usr/bin/baz-editor': 1000, '/usr/bin/url-handler': 10, '/usr/bin/bash': 10,
 };
+const DPKG_Q = 'dpkg-query -W -f ${binary:Package}\\t${Installed-Size}\\t${Version}\\t${db:Status-Abbrev}\\n';
 const DPKG_S = 'dpkg -S /usr/share/applications/baz-editor.desktop /usr/share/applications/foo-viewer.desktop /usr/share/applications/url-handler.desktop';
+const RPM_Q = 'rpm -qa --qf %{NAME}\\t%{SIZE}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n';
+const RPM_F = 'rpm -qf --qf %{NAME}\\n /usr/share/applications/baz-editor.desktop /usr/share/applications/foo-viewer.desktop /usr/share/applications/url-handler.desktop';
 
 function linuxExec(o = {}) {
   return fakeExec({
-    'dpkg-query -W -f ${Package}\\t${Installed-Size}\\t${Version}\\n': { stdout: fixture('linux', 'programs-dpkg.txt') },
-    [DPKG_S]: { stdout: fixture('linux', 'programs-dpkg-owners.txt') },
-    'flatpak list --app --columns=application,size': { stdout: o.flatpak !== undefined ? o.flatpak : fixture('linux', 'programs-flatpak.txt') },
-    'snap list': { stdout: fixture('linux', 'programs-snap.txt') },
+    [DPKG_Q]: o.dpkg || { stdout: fixture('linux', 'programs-dpkg.txt') },
+    [DPKG_S]: o.owners || { stdout: fixture('linux', 'programs-dpkg-owners.txt') },
+    'flatpak list --app --columns=application,size': o.flatpak || { stdout: fixture('linux', 'programs-flatpak.txt') },
+    'snap list': o.snap || { stdout: fixture('linux', 'programs-snap.txt') },
   });
 }
 
-test('linux: dpkg output is parsed; only packages owning a visible launcher are apps (one dpkg -S call)', async () => {
+test('linux: dpkg output is parsed (config-only packages dropped); only packages owning a visible launcher are apps (one dpkg -S call)', async () => {
   const exec = linuxExec();
   const { ctx } = mk('linux', { files: LINUX_FILES, extras: { contents: DESKTOP }, exec });
-  const programs = await listPrograms(ctx);
-  const dpkg = programs.filter((p) => p.source === 'dpkg');
-  assert.deepEqual(dpkg.map((p) => p.name), ['bash', 'foo-viewer', 'libfoo1', 'baz-editor', 'url-handler']);
-  assert.deepEqual(dpkg.map((p) => p.isApp), [false, true, false, true, false]); // url-handler has NoDisplay=true
+  const d = await listProgramsDetailed(ctx);
+  assert.equal(d.complete, true);
+  const dpkg = d.programs.filter((p) => p.source === 'dpkg');
+  assert.deepEqual(dpkg.map((p) => p.name), ['bash', 'foo-viewer', 'libfoo1:amd64', 'libfoo1:i386', 'baz-editor', 'url-handler']); // old-removed is "rc"
+  assert.deepEqual(dpkg.map((p) => p.isApp), [false, true, false, false, true, false]); // url-handler has NoDisplay=true
   const foo = dpkg[1];
   assert.equal(foo.version, '2.0-1');
   assert.equal(foo.sizeBytes, 20480 * 1024);
   assert.deepEqual(foo.executables, ['/usr/bin/foo-viewer']);
-  assert.deepEqual(dpkg[3].executables, ['/usr/bin/baz-editor']);
+  assert.deepEqual(dpkg[4].executables, ['/usr/bin/baz-editor']);
   assert.deepEqual(foo.uninstall, { kind: 'pkg-manager', id: 'foo-viewer', command: ['apt-get', 'remove', '-y', 'foo-viewer'] });
   assert.equal(exec.calls.filter((c) => c.cmd === 'dpkg').length, 1);
   assert.equal(exec.calls[0].opts.timeoutMs > 0, true);
@@ -557,12 +884,16 @@ test('linux: flatpak apps and snaps are listed; base, core and snapd snaps are n
 
 test('linux: without dpkg the rpm database is used, with one rpm -qf call for the launchers', async () => {
   const exec = fakeExec({
-    'dpkg-query -W -f ${Package}\\t${Installed-Size}\\t${Version}\\n': { code: 127, stderr: 'not found' },
-    'rpm -qa --qf %{NAME}\\t%{SIZE}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n': { stdout: fixture('linux', 'programs-rpm.txt') },
-    'rpm -qf --qf %{NAME}\\n /usr/share/applications/baz-editor.desktop /usr/share/applications/foo-viewer.desktop /usr/share/applications/url-handler.desktop': { stdout: 'baz-editor-x\nfoo-viewer\nfile /usr/share/applications/url-handler.desktop is not owned by any package\n' },
+    [DPKG_Q]: ABSENT,
+    [RPM_Q]: { stdout: fixture('linux', 'programs-rpm.txt') },
+    [RPM_F]: { stdout: 'baz-editor-x\nfoo-viewer\nfile /usr/share/applications/url-handler.desktop is not owned by any package\n' },
+    'flatpak list --app --columns=application,size': ABSENT,
+    'snap list': ABSENT,
   });
   const { ctx } = mk('linux', { files: LINUX_FILES, extras: { contents: DESKTOP }, exec });
-  const programs = await listPrograms(ctx);
+  const d = await listProgramsDetailed(ctx);
+  assert.equal(d.complete, true); // flatpak and snap are simply not installed
+  const programs = d.programs;
   assert.deepEqual(programs.map((p) => [p.name, p.source, p.isApp]), [['bash', 'rpm', false], ['foo-viewer', 'rpm', true], ['glibc', 'rpm', false]]);
   assert.equal(programs[0].publisher, 'Example Vendor');
   assert.equal(programs[1].publisher, '');
@@ -570,9 +901,43 @@ test('linux: without dpkg the rpm database is used, with one rpm -qf call for th
   assert.deepEqual(programs[1].uninstall.command, ['rpm', '-e', 'foo-viewer']);
 });
 
-test('linux scan: only apps are considered; binary atime (low) older than 180 days gives a finding', async () => {
+test('linux: a failing package source, launcher query or installed flatpak/snap makes the list incomplete', async () => {
+  const run = async (exec, o = {}) => listProgramsDetailed(mk('linux', { files: LINUX_FILES, extras: { contents: DESKTOP }, exec, ...o }).ctx);
+  const rpmAbsent = { [RPM_Q]: ABSENT, 'flatpak list --app --columns=application,size': ABSENT, 'snap list': ABSENT };
+  // dpkg and rpm both unusable
+  for (const dpkg of [ABSENT, { code: 1 }, { timedOut: true, code: -1 }, { stdout: 'x\t1\t1\tii ', truncated: true }]) {
+    const d = await run(fakeExec({ [DPKG_Q]: dpkg, ...rpmAbsent }));
+    assert.equal(d.complete, false);
+    assert.deepEqual(d.failed, ['packages']);
+  }
+  // dpkg fails but rpm works: still complete
+  const viaRpm = await run(fakeExec({ [DPKG_Q]: { code: 1 }, [RPM_Q]: { stdout: fixture('linux', 'programs-rpm.txt') }, [RPM_F]: { stdout: 'a\nb\nc\n' }, 'flatpak list --app --columns=application,size': ABSENT, 'snap list': ABSENT }));
+  assert.equal(viaRpm.complete, true);
+  // desktop-owner query: timeout, throw, unreadable folder, rpm count mismatch
+  for (const owners of [{ timedOut: true, code: -1 }, 'throw', { code: 1, stdout: '' }]) {
+    const exec = linuxExec({ owners: owners === 'throw' ? () => { throw new Error('x'); } : owners });
+    const d = await run(exec);
+    assert.equal(d.complete, false, JSON.stringify(owners));
+    assert.deepEqual(d.failed, ['desktop-owners']);
+    assert.ok(d.programs.every((p) => p.source !== 'dpkg' || p.isApp === false));
+  }
+  const denied = await run(linuxExec(), { fsOpts: { denied: ['/usr/share/applications'] } });
+  assert.deepEqual(denied.failed, ['desktop-owners']);
+  const mismatch = await run(fakeExec({ [DPKG_Q]: ABSENT, [RPM_Q]: { stdout: fixture('linux', 'programs-rpm.txt') }, [RPM_F]: { stdout: 'a\nb\n' }, 'flatpak list --app --columns=application,size': ABSENT, 'snap list': ABSENT }));
+  assert.deepEqual(mismatch.failed, ['desktop-owners']);
+  // no applications folder at all is fine
+  const noDesktop = await run(linuxExec(), { files: { '/usr/bin/bash': 1 } });
+  assert.equal(noDesktop.complete, true);
+  // flatpak or snap installed but failing
+  assert.deepEqual((await run(linuxExec({ flatpak: { code: 1 } }), {})).failed, ['flatpak']);
+  assert.deepEqual((await run(linuxExec({ snap: { timedOut: true, code: -1 } }), {})).failed, ['snap']);
+  assert.equal((await run(linuxExec({ flatpak: ABSENT, snap: ABSENT }), {})).complete, true);
+});
+
+test('linux scan: only apps are considered; a stale binary atime on an atime-updating mount (low) gives a finding', async () => {
   const atimes = { '/usr/bin/foo-viewer': ago(400), '/usr/bin/baz-editor': ago(10), '/usr/bin/bash': ago(900), '/usr/bin/url-handler': ago(900) };
-  const { ctx } = mk('linux', { files: LINUX_FILES, extras: { atimes, contents: DESKTOP }, exec: linuxExec() });
+  const contents = { ...DESKTOP, '/proc/mounts': '/dev/sda1 / ext4 rw,relatime 0 0\n' };
+  const { ctx } = mk('linux', { files: LINUX_FILES, extras: { atimes, contents }, exec: linuxExec() });
   const findings = await scanPrograms(ctx);
   assert.equal(findings.length, 1); // libraries, hidden launchers, recently used and record-less apps: none
   const f = findings[0];
@@ -584,17 +949,65 @@ test('linux scan: only apps are considered; binary atime (low) older than 180 da
   assert.deepEqual(f.paths, []);
   assert.equal(f.needsAdmin, true); // apt-get needs root; pc-care never elevates itself
   assert.deepEqual(f.actions, [{ type: 'uninstall', reversible: false, kind: 'pkg-manager', id: 'foo-viewer', command: ['apt-get', 'remove', '-y', 'foo-viewer'], name: 'foo-viewer' }]);
-  const admin = mk('linux', { files: LINUX_FILES, extras: { atimes, contents: DESKTOP }, exec: linuxExec(), isAdmin: true });
+  const admin = mk('linux', { files: LINUX_FILES, extras: { atimes, contents }, exec: linuxExec(), isAdmin: true });
   assert.equal((await scanPrograms(admin.ctx))[0].needsAdmin, undefined);
   // no known folder: the root volume must be in scope
-  const narrow = mk('linux', { files: LINUX_FILES, extras: { atimes, contents: DESKTOP }, exec: linuxExec(), scope: [HOMES.linux] });
+  const narrow = mk('linux', { files: LINUX_FILES, extras: { atimes, contents }, exec: linuxExec(), scope: [HOMES.linux] });
   assert.deepEqual(await scanPrograms(narrow.ctx), []);
+});
+
+test('linux lastUsed: a stale atime counts only when the mount updates it (relatime or strictatime); a fresh one always protects', async () => {
+  const exe = '/usr/bin/foo-viewer';
+  const prog = { name: 'foo-viewer', executables: [exe], source: 'dpkg' };
+  const via = (mounts, days) => mk('linux', { files: LINUX_FILES, extras: { atimes: { [exe]: ago(days) }, contents: mounts === null ? {} : { '/proc/mounts': mounts } }, exec: fakeExec({}) });
+  const REL = '/dev/sda1 / ext4 rw,relatime 0 0\n';
+  const NOA = '/dev/sda1 / ext4 rw,noatime 0 0\n';
+  assert.equal((await lastUsed(prog, via(REL, 400).ctx)).at.getTime(), ago(400));
+  assert.equal((await lastUsed(prog, via('/dev/sda1 / ext4 rw,strictatime 0 0\n', 400).ctx)).confidence, 'low');
+  assert.deepEqual(await lastUsed(prog, via(NOA, 400).ctx), NO_RECORD); // noatime: the old value only means "never refreshed"
+  assert.deepEqual(await lastUsed(prog, via(null, 400).ctx), NO_RECORD); // mounts unreadable
+  assert.equal((await lastUsed(prog, via(NOA, 30).ctx)).at.getTime(), ago(30)); // but a fresh one protects
+  assert.equal((await lastUsed(prog, via(null, 30).ctx)).at.getTime(), ago(30));
+  // the longest matching mount point decides
+  const nested = '/dev/sda1 / ext4 rw,relatime 0 0\n/dev/sdb1 /usr ext4 rw,noatime 0 0\n';
+  assert.deepEqual(await lastUsed(prog, via(nested, 400).ctx), NO_RECORD);
+  const other = '/dev/sda1 / ext4 rw,noatime 0 0\n/dev/sdb1 /home ext4 rw,relatime 0 0\n';
+  assert.deepEqual(await lastUsed(prog, via(other, 400).ctx), NO_RECORD); // /home does not contain /usr/bin
+  const spaced = '/dev/sda1 / ext4 rw,relatime 0 0\n/dev/sdb1 /usr/bin ext4 rw,noatime 0 0\n';
+  assert.deepEqual(await lastUsed(prog, via(spaced, 400).ctx), NO_RECORD);
+});
+
+test('linux lastUsed: a running process (readlink of /proc/<pid>/exe) means in use', async () => {
+  const files = { ...LINUX_FILES, '/proc/4242/status': 1, '/proc/1/status': 1, '/proc/self/status': 1 };
+  const links = { '/proc/4242/exe': '/usr/bin/foo-viewer (deleted)', '/proc/1/exe': '/sbin/init' };
+  const atimes = { '/usr/bin/foo-viewer': ago(900) };
+  const { ctx } = mk('linux', { files, extras: { atimes, links, contents: { ...DESKTOP, '/proc/mounts': '/dev/sda1 / ext4 rw,relatime 0 0\n' } }, exec: linuxExec() });
+  assert.deepEqual(await scanPrograms(ctx), []);
+  const [p] = (await listPrograms(ctx)).filter((x) => x.name === 'foo-viewer');
+  assert.equal((await lastUsed(p, ctx)).source, 'running');
+});
+
+test('linux: multi-arch dpkg duplicates get distinct finding ids', async () => {
+  const dpkg = { stdout: 'foo-viewer:amd64\t20480\t2.0-1\tii \nfoo-viewer:i386\t20480\t2.0-1\tii \n' };
+  const owners = { stdout: 'foo-viewer:amd64, foo-viewer:i386: /usr/share/applications/foo-viewer.desktop\n' };
+  const exec = fakeExec({
+    [DPKG_Q]: dpkg,
+    'dpkg -S /usr/share/applications/baz-editor.desktop /usr/share/applications/foo-viewer.desktop /usr/share/applications/url-handler.desktop': owners,
+    'flatpak list --app --columns=application,size': ABSENT,
+    'snap list': ABSENT,
+  });
+  const atimes = { '/usr/bin/foo-viewer': ago(400) };
+  const { ctx } = mk('linux', { files: LINUX_FILES, extras: { atimes, contents: { ...DESKTOP, '/proc/mounts': '/dev/sda1 / ext4 rw,relatime 0 0\n' } }, exec });
+  const findings = await scanPrograms(ctx);
+  assert.equal(findings.length, 2);
+  assert.notEqual(findings[0].id, findings[1].id);
+  assert.deepEqual(findings.map((f) => f.actions[0].command[3]).sort(), ['foo-viewer:amd64', 'foo-viewer:i386']);
 });
 
 // ---------------------------------------------------------------- safety
 
 test('read-only: only listing tools are run, and the scripts contain nothing that changes the machine', async () => {
-  const LISTING = new Set(['powershell.exe', 'fsutil', 'defaults', 'mdls', 'brew', 'dpkg-query', 'dpkg', 'rpm', 'flatpak', 'snap']);
+  const LISTING = new Set(['powershell.exe', 'fsutil', 'defaults', 'mdls', 'brew', 'ps', 'dpkg-query', 'dpkg', 'rpm', 'flatpak', 'snap']);
   const runs = [
     mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), userAssist: userAssistFixture(), fsutil: 'DisableLastAccess = 0' }) }),
     mk('darwin', { files: MAC_FILES, exec: darwinExec() }),
@@ -615,13 +1028,16 @@ test('never throws when a tool is missing, slow or prints junk, on every platfor
   for (const platform of ['win32', 'darwin', 'linux']) {
     for (const out of junk) {
       const { ctx } = mk(platform, { files: LINUX_FILES, exec: fakeExec(() => ({ stdout: out })) });
-      assert.ok(Array.isArray(await listPrograms(ctx)));
+      const d = await listProgramsDetailed(ctx);
+      assert.ok(Array.isArray(d.programs));
       assert.ok(Array.isArray(await scanPrograms(ctx)));
     }
     const missing = mk(platform, { exec: fakeExec({}) });
     assert.deepEqual(await scanPrograms(missing.ctx), []);
+    assert.equal((await listProgramsDetailed(missing.ctx)).complete, false);
   }
   const { ctx } = mk('freebsd', { exec: fakeExec({}) });
   assert.deepEqual(await listPrograms(ctx), []);
-  assert.deepEqual(await lastUsed({ name: 'x' }, ctx), { at: null, source: 'none', confidence: 'low' });
+  assert.equal((await listProgramsDetailed(ctx)).complete, false);
+  assert.deepEqual(await lastUsed({ name: 'x' }, ctx), NO_RECORD);
 });
