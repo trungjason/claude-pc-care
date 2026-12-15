@@ -8,9 +8,10 @@ const { formatBytes, renderDisk, renderSecurity, renderActSummary } = require('.
 
 const GB = 2 ** 30;
 const gb = (x) => Math.round(x * GB);
+const ACT = [{ type: 'quarantine', reversible: true }];
 
 function f(id, tier, size, title, over) {
-  return { id, skill: 'disk-cleanup', kind: 'k', category: 'c', title, paths: [], sizeBytes: size, tier, reasons: [], actions: [], ...over };
+  return { id, skill: 'disk-cleanup', kind: 'k', category: 'c', title, paths: [], sizeBytes: size, tier, reasons: [], actions: tier === 'handsoff' ? [] : ACT, ...over };
 }
 
 test('formatBytes', () => {
@@ -35,7 +36,7 @@ const diskFixture = () => [
   f('c000000001', 'yours', gb(5.4), 'Unused program: Foo Studio (last run ~14 months ago, confidence: medium)'),
   f('c000000002', 'yours', gb(2.5), 'Large old file: archive.iso'),
   f('d000000001', 'handsoff', gb(12), 'hiberfil.sys', { reasons: ['how to turn hibernation off, if you want'] }),
-  f('e000000001', 'safe', 0, '~\\AppData\\Roaming\\x9svc.exe: unsigned, auto-starts', { kind: 'suspicious-hint', tier: undefined }),
+  f('e000000001', 'safe', 0, '~\\AppData\\Roaming\\x9svc.exe: unsigned, auto-starts', { kind: 'suspicious-hint', tier: undefined, actions: [] }),
 ];
 
 test('renderDisk matches the fixture (handsoff excluded from sums, hints after tiers)', () => {
@@ -109,4 +110,39 @@ test('renderActSummary', () => {
     renderActSummary({ freedBytes: 0, heldBytes: 0, skipped: [{ id: 'a1', reason: 'in-use' }, { id: 'b2', reason: 'changed' }] }),
     'Freed now: 0 B · Held in quarantine: 0 B\nSkipped (2):\n   a1: in-use\n   b2: changed',
   );
+});
+
+test('renderDisk: findings with no action are shown with their size but not counted as reclaimable', () => {
+  const how = 'Clear it by hand: in Xcode open Settings > Locations';
+  const out = renderDisk({
+    scope: 'C:\\',
+    findings: [
+      f('a000000001', 'safe', gb(2), 'npm cache'),
+      f('a000000002', 'safe', gb(5), 'Xcode DerivedData', { actions: [], reasons: [how, 'rebuilds'] }),
+      f('b000000001', 'check', gb(1), 'Old thing', { actions: [], reasons: ['by hand too'] }),
+    ],
+    needsAdmin: [],
+    partial: false,
+  });
+  assert.match(out, /^C:\\ scan: 2\.0 GB reclaimable$/m);
+  assert.match(out, /^🟢 SAFE: rebuilds itself \(2\.0 GB, plus 5\.0 GB to clear by hand\)$/m);
+  assert.match(out, /^🟡 CHECK FIRST \(1\.0 GB to clear by hand\)$/m);
+  const line = out.split('\n').find((l) => l.includes('Xcode DerivedData'));
+  assert.match(line, /5\.0 GB/);
+  assert.match(line, /\[by hand\]/);
+  assert.ok(line.includes(how), line);
+  assert.ok(!line.includes('[a000000002]'), 'no id: it cannot be picked');
+  // by-hand items come after the ones pc-care can act on, within the tier
+  assert.ok(out.indexOf('npm cache') < out.indexOf('Xcode DerivedData'));
+});
+
+test('renderDisk: a roll-up of by-hand items is marked too, and a tier of only by-hand items says so', () => {
+  const out = renderDisk({
+    scope: 'C:\\',
+    findings: [f('r000000001', 'safe', gb(1), '2 smaller developer cache items', { kind: 'rollup', actions: [], reasons: ['Clear it by hand: a | Clear it by hand: b'] })],
+    needsAdmin: [],
+    partial: false,
+  });
+  assert.match(out, /scan: 0 B reclaimable/);
+  assert.match(out, /\[by hand\].*Clear it by hand: a/);
 });

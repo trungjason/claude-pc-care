@@ -41,7 +41,7 @@ function mk(platform, files = {}, o = {}) {
     env: o.env || {},
     now: NOW,
     exec: o.exec || fakeExec({}),
-    fs: memFs(files, o.fs),
+    fs: memFs(files, { platform, ...o.fs }),
     isAdmin: !!o.isAdmin,
     scope: o.scope || [VOLUME[platform]],
     budgetMs: o.budgetMs,
@@ -220,7 +220,10 @@ test('a folder whose newest file is recent, or whose age cannot be read, stays o
   const files2 = { [path.win32.join(temp, 'big', 'a')]: { size: 7, mtimeMs: NOW_MS - 9 * DAY }, [path.win32.join(temp, 'f.tmp')]: { size: 9, mtimeMs: NOW_MS - 9 * DAY } };
   const { ctx: c2 } = mk('win32', files2, { budgetMs: 0 });
   const r = byEntry(await scanCaches(c2), 'user-temp');
-  assert.ok(!r || !r.paths.includes(path.win32.join(temp, 'big')));
+  assert.ok(r, 'the old file is still offered');
+  assert.equal(r.partial, true);
+  assert.deepEqual(r.paths, [path.win32.join(temp, 'f.tmp')]);
+  assert.ok(!r.paths.includes(path.win32.join(temp, 'big')));
 });
 
 test('crash dumps: user folders on win32 and macOS list old children; /var/crash needs admin', async () => {
@@ -299,13 +302,13 @@ test('information-only macOS items: Xcode DerivedData and simulator caches have 
 
 // ---------------------------------------------------------------- recycle bin (C6)
 
-test('Recycle Bin: one empty-bin finding per drive in scope, check tier, no paths', async () => {
+test('Recycle Bin: one empty-bin finding per drive whose root is in scope, check tier, no paths', async () => {
   const files = {
     'C:\\$Recycle.Bin\\S-1-5-21-1\\$R1': 4 * MB,
     'D:\\$Recycle.Bin\\S-1-5-21-1\\$R2': 9 * MB,
     'E:\\$Recycle.Bin\\S-1-5-21-1\\$R3': 1 * MB,
   };
-  const { ctx } = mk('win32', files, { scope: ['C:\\', 'd:\\Projects', 'D:\\Other', '\\\\server\\share'] });
+  const { ctx } = mk('win32', files, { scope: ['C:\\', 'd:', 'E:\\Projects', '\\\\server\\share'] });
   const bins = (await scanCaches(ctx)).filter((f) => f.category === 'recycle bin');
   assert.deepEqual(bins.map((f) => f.actions[0].drive), ['C', 'D']);
   for (const b of bins) {
@@ -323,10 +326,14 @@ test('Recycle Bin: one empty-bin finding per drive in scope, check tier, no path
   assert.ok(bins[1].title.includes('D:'));
 });
 
-test('Recycle Bin: a scope that names no drive falls back to the system drive; an empty bin yields nothing', async () => {
-  const files = { 'Z:\\$Recycle.Bin\\S-1\\$R1': 2 * MB, 'C:\\$Recycle.Bin\\S-1\\$R1': 3 * MB };
-  const a = mk('win32', files, { scope: [], env: { SystemDrive: 'Z:' } });
-  assert.deepEqual((await scanCaches(a.ctx)).filter((f) => f.category === 'recycle bin').map((f) => f.actions[0].drive), ['Z']);
+test('Recycle Bin: a scope inside a drive, or naming no drive, offers no bin; an empty bin yields nothing', async () => {
+  const files = { 'Z:\\$Recycle.Bin\\S-1\\$R1': 2 * MB, 'C:\\$Recycle.Bin\\S-1\\$R1': 3 * MB, 'D:\\$Recycle.Bin\\S-1\\$R1': 4 * MB };
+  const bins = async (scope, env) => (await scanCaches(mk('win32', files, { scope, env }).ctx)).filter((f) => f.category === 'recycle bin');
+  assert.deepEqual(await bins([], { SystemDrive: 'Z:' }), [], 'no fallback to the system drive');
+  assert.deepEqual(await bins(['D:\\Projects']), [], 'a folder on D: must not offer to empty all of D:');
+  assert.deepEqual(await bins([HOMES.win32]), [], 'the home folder does not hold the C: bin');
+  assert.deepEqual(await bins(['\\\\server\\share']), []);
+  assert.deepEqual((await bins(['D:\\'])).map((f) => f.actions[0].drive), ['D']);
   const b = mk('win32', { 'C:\\$Recycle.Bin\\S-1\\$R1': 0 }, { scope: ['C:\\'] });
   assert.deepEqual((await scanCaches(b.ctx)).filter((f) => f.category === 'recycle bin'), []);
 });
@@ -341,6 +348,22 @@ test('Trash on macOS and Linux is one finding with no drive', async () => {
   const lf = (await scanCaches(l.ctx)).find((f) => f.category === 'recycle bin');
   assert.deepEqual(lf.actions, [{ type: 'empty-bin', reversible: false }]);
   assert.equal(lf.sizeBytes, 2 * MB + 100);
+});
+
+test('Trash on macOS and Linux is offered only when the folders the action empties are inside scope', async () => {
+  const mac = { [`${HOMES.darwin}/.Trash/a.txt`]: 3 * MB };
+  const lin = { [`${HOMES.linux}/.local/share/Trash/files/a.txt`]: 2 * MB, [`${HOMES.linux}/.local/share/Trash/info/a.txt.trashinfo`]: 100 };
+  const has = async (platform, files, scope) => (await scanCaches(mk(platform, files, { scope }).ctx)).some((f) => f.category === 'recycle bin');
+  for (const [platform, files] of [['darwin', mac], ['linux', lin]]) {
+    const home = HOMES[platform];
+    assert.equal(await has(platform, files, [home]), true, `${platform} home in scope`);
+    assert.equal(await has(platform, files, ['/']), true);
+    assert.equal(await has(platform, files, [`${home}/Documents`]), false, `${platform} a sibling folder`);
+    assert.equal(await has(platform, files, [`${home}/Projects/app`]), false);
+    assert.equal(await has(platform, files, []), false);
+  }
+  assert.equal(await has('linux', lin, [`${HOMES.linux}/.local/share/Trash/files`]), false, 'the info folder is emptied too');
+  assert.equal(await has('linux', lin, [`${HOMES.linux}/.local/share/Trash`]), true);
 });
 
 // ---------------------------------------------------------------- Linux ~/.cache (C7)
@@ -372,10 +395,10 @@ test('Linux ~/.cache: only children no other entry already covers, as a check-ti
 });
 
 test('XDG_CACHE_HOME moves the Linux cache root', async () => {
-  const { ctx } = mk('linux', { '/data/xdg/pip/a': 3 * MB, '/data/xdg/app/b': 2 * MB, [`${HOMES.linux}/.cache/pip/a`]: 9 * MB }, { env: { XDG_CACHE_HOME: '/data/xdg' } });
+  const { ctx } = mk('linux', { '/data/xdg-cache/pip/a': 3 * MB, '/data/xdg-cache/app/b': 2 * MB, [`${HOMES.linux}/.cache/pip/a`]: 9 * MB }, { env: { XDG_CACHE_HOME: '/data/xdg-cache' } });
   const found = await scanCaches(ctx);
   assert.equal(byEntry(found, 'pip-cache').sizeBytes, 3 * MB);
-  assert.deepEqual(byEntry(found, 'linux-user-cache').paths, ['/data/xdg/app']);
+  assert.deepEqual(byEntry(found, 'linux-user-cache').paths, ['/data/xdg-cache/app']);
 });
 
 // ---------------------------------------------------------------- tier/action rules, rollup compatibility
@@ -450,6 +473,9 @@ test('splitPattern expands ~, %VAR% and $XDG_CACHE_HOME with the platform path r
   const lin = { platform: 'linux', home: HOMES.linux, env: {} };
   assert.deepEqual(splitPattern('$XDG_CACHE_HOME/pip', lin), { base: `${HOMES.linux}/.cache`, segments: ['pip'] });
   assert.equal(splitPattern('$XDG_CACHE_HOME/pip', { ...lin, env: { XDG_CACHE_HOME: 'relative' } }).base, `${HOMES.linux}/.cache`);
+  assert.equal(splitPattern('$XDG_CACHE_HOME/pip', { ...lin, env: { XDG_CACHE_HOME: '/data/projects' } }).base, `${HOMES.linux}/.cache`);
+  assert.equal(splitPattern('~/.npm', { ...lin, home: '' }), null);
+  assert.equal(splitPattern('%LOCALAPPDATA%/x', { ...win, home: '' }).base, 'D:\\Data\\Local', 'a valid env base needs no home');
   assert.deepEqual(splitPattern('~/.npm', lin), { base: HOMES.linux, segments: ['.npm'] });
   assert.deepEqual(splitPattern('/var/crash', lin), { base: '/', segments: ['var', 'crash'] });
 });
@@ -510,6 +536,134 @@ test('invariant: for every entry and platform, a path-based or native-clean find
     }
   }
   assert.ok(checked > 40, `only ${checked} paths checked`);
+});
+
+// ---------------------------------------------------------------- broad environment bases (I1)
+
+const OLD = NOW_MS - 10 * DAY;
+const oldFile = (p) => [p, { size: 1000, mtimeMs: OLD }];
+const allPaths = (found) => found.flatMap((f) => f.paths);
+
+test('a TEMP value that is the home folder, an ancestor, a volume root or an ordinary folder is ignored', async () => {
+  const w = (...s) => path.win32.join(...s);
+  const home = HOMES.win32;
+  const files = Object.fromEntries([
+    oldFile(w(home, 'Documents', 'thesis.docx')),
+    oldFile(w(home, 'Projects', 'app', 'a.js')),
+    oldFile('D:\\Backups\\b.bak'),
+    oldFile('D:\\Projects\\p.txt'),
+    oldFile(w(home, 'AppData', 'Local', 'Temp', 'real.tmp')),
+  ]);
+  const bad = [home, path.win32.dirname(home), 'D:\\', 'D:', 'D:\\Projects', 'C:\\Windows', '\\Temp', 'Temp', 'D:\\Temp\\..\\Projects', home + '\\Documents'];
+  for (const TEMP of bad) {
+    const { ctx } = mk('win32', files, { env: { TEMP }, scope: ['C:\\', 'D:\\'] });
+    const found = await scanCaches(ctx);
+    const t = byEntry(found, 'user-temp');
+    assert.deepEqual(t && t.paths, [w(home, 'AppData', 'Local', 'Temp', 'real.tmp')], `TEMP=${TEMP}`);
+    const listed = allPaths(found).join('\n');
+    assert.ok(!/Documents|Projects|Backups/.test(listed), `TEMP=${TEMP}: ${listed}`);
+  }
+});
+
+test('TEMP names a real temp folder: it is used, even on another drive or with a numbered subfolder', async () => {
+  const files = Object.fromEntries([oldFile('D:\\Temp\\x.tmp'), oldFile(`${HOMES.win32}\\AppData\\Local\\Temp\\2\\y.tmp`)]);
+  const d = mk('win32', files, { env: { TEMP: 'D:\\Temp' }, scope: ['C:\\', 'D:\\'] });
+  assert.deepEqual(byEntry(await scanCaches(d.ctx), 'user-temp').paths, ['D:\\Temp\\x.tmp']);
+  const n = mk('win32', files, { env: { TMP: `${HOMES.win32}\\AppData\\Local\\Temp\\2` } });
+  assert.deepEqual(byEntry(await scanCaches(n.ctx), 'user-temp').paths, [`${HOMES.win32}\\AppData\\Local\\Temp\\2\\y.tmp`]);
+});
+
+test('TEMP = the Windows Temp folder: nothing under it is offered for deletion (act would refuse it)', async () => {
+  const files = Object.fromEntries([oldFile('C:\\Windows\\Temp\\a.tmp'), oldFile('C:\\Windows\\Temp\\sub\\b.tmp')]);
+  const { ctx } = mk('win32', files, { env: { TEMP: 'C:\\Windows\\Temp' }, isAdmin: true });
+  const found = await scanCaches(ctx);
+  assert.equal(byEntry(found, 'user-temp'), undefined);
+  for (const f of found.filter((x) => x.actions.length > 0)) assert.ok(!f.paths.some((p) => /\\Windows\\/i.test(p)), f.title);
+});
+
+test('XDG_CACHE_HOME must look like a cache folder and not be home or above it', async () => {
+  const files = {
+    [`${HOMES.linux}/Documents/a.txt`]: { size: 5, mtimeMs: OLD },
+    [`${HOMES.linux}/.cache/app/blob`]: { size: 7, mtimeMs: OLD },
+    '/data/projects/proj/src.c': { size: 9, mtimeMs: OLD },
+    '/data/cache/thing/blob': { size: 11, mtimeMs: OLD },
+  };
+  const generic = async (XDG_CACHE_HOME) => byEntry(await scanCaches(mk('linux', files, { env: { XDG_CACHE_HOME } }).ctx), 'linux-user-cache');
+  for (const bad of [HOMES.linux, '/home', '/', '/data/projects', 'cache', '/home/alice/Documents']) {
+    assert.deepEqual((await generic(bad)).paths, [`${HOMES.linux}/.cache/app`], `XDG_CACHE_HOME=${bad}`);
+  }
+  assert.deepEqual((await generic('/data/cache')).paths, ['/data/cache/thing']);
+  assert.equal(await generic('/data/Caches'), undefined, 'a folder named like a cache is accepted as a base, and has nothing in it here');
+});
+
+test('an empty or relative home yields no home-based paths, and nothing throws', async () => {
+  for (const home of ['', undefined, 'relative/home']) {
+    const { ctx, logs } = mk('linux', { '/var/crash/a': { size: 5, mtimeMs: OLD } }, { isAdmin: true });
+    const found = await scanCaches({ ...ctx, home });
+    for (const p of allPaths(found)) assert.ok(p.startsWith('/'), `${JSON.stringify(home)}: ${p}`);
+    assert.ok(!allPaths(found).some((p) => p.startsWith('relative')));
+    assert.deepEqual(logs, []);
+  }
+  const w = mk('win32', {});
+  assert.deepEqual(await scanCaches({ ...w.ctx, home: '' }), []);
+});
+
+// ---------------------------------------------------------------- scan-time protection check (R-b)
+
+test('a finding never lists a path that act would refuse; refused paths are not counted', async () => {
+  const home = HOMES.linux;
+  const files = {
+    [`${home}/.okcache/a.bin`]: 1000,
+    [`${home}/Documents/cache/b.bin`]: 5000,
+    [`${home}/.other/c.bin`]: 700,
+    '/usr/lib/cache/d.bin': 9000,
+  };
+  const entry = (id, tier, paths, extra = {}) => ({ id, platforms: ['linux'], category: 'package cache', title: id, tier, reason: 'r', paths, ...extra });
+  const entries = [
+    entry('del', 'safe', ['~/.okcache', '~/Documents/cache']),
+    entry('quar', 'check', ['~/Documents/cache']),
+    entry('nat', 'safe', ['~/.other', '/usr/lib/cache'], { nativeClean: { command: ['tool', 'clean'], reversible: false } }),
+    entry('info', 'safe', ['/usr/lib/cache'], { infoOnly: 'by hand' }),
+  ];
+  const { ctx, logs } = mk('linux', files);
+  const found = await scanCaches(ctx, { entries });
+  const by = (id) => found.find((f) => f.id === findingId('cache', id));
+  assert.deepEqual(by('del').paths, [`${home}/.okcache`]);
+  assert.equal(by('del').sizeBytes, 1000);
+  assert.equal(by('quar'), undefined, 'every path refused: no finding');
+  assert.deepEqual(by('nat').paths, [`${home}/.other`]);
+  assert.equal(by('nat').sizeBytes, 700);
+  assert.deepEqual(by('info').paths, ['/usr/lib/cache'], 'information-only findings carry no action, so nothing is refused');
+  assert.equal(by('info').sizeBytes, 9000);
+  assert.deepEqual(logs, []);
+});
+
+test('paths outside the run scope are not offered either', async () => {
+  const files = { [`${HOMES.linux}/.npm/a`]: 1000, '/data/other/.npm/x': 5 };
+  const { ctx } = mk('linux', files, { scope: ['/data/other'] });
+  assert.equal(byEntry(await scanCaches(ctx), 'npm-cache'), undefined);
+  const { ctx: c2 } = mk('linux', files, { scope: [HOMES.linux] });
+  assert.equal(byEntry(await scanCaches(c2), 'npm-cache').sizeBytes, 1000);
+});
+
+test('information-only findings put the way to clear them first, where the report shows it', async () => {
+  const { ctx } = mk('darwin', { [`${HOMES.darwin}/Library/Developer/Xcode/DerivedData/a/b`]: 5 * MB });
+  const dd = byEntry(await scanCaches(ctx), 'xcode-derived-data');
+  assert.match(dd.reasons[0], /^Clear it by hand: In Xcode/);
+});
+
+// ---------------------------------------------------------------- the in-memory fs behaves like a real one
+
+test('mem-fs: case folds only for win32 and darwin, and volume roots resolve', async () => {
+  const lin = memFs({ '/home/alice/.npm/a': 1 }, { platform: 'linux' });
+  await assert.rejects(lin.promises.lstat('/home/alice/.NPM'), { code: 'ENOENT' });
+  assert.ok((await lin.promises.lstat('/home/alice/.npm')).isDirectory());
+  assert.deepEqual(await lin.promises.readdir('/'), ['home']);
+  const win = memFs({ 'D:\\Backups\\b.bak': 1, 'D:\\Projects\\p': 2 }, { platform: 'win32' });
+  assert.ok((await win.promises.lstat('d:\\backups')).isDirectory());
+  for (const root of ['D:\\', 'D:', 'd:/']) assert.deepEqual((await win.promises.readdir(root)).sort(), ['Backups', 'Projects'], root);
+  const mac = memFs({ '/Users/alice/.Trash/a': 1 }, { platform: 'darwin' });
+  assert.ok((await mac.promises.lstat('/users/alice/.trash')).isDirectory());
 });
 
 // ---------------------------------------------------------------- hand-off to plan and act

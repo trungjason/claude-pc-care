@@ -12,7 +12,7 @@ const { paths } = require('../lib/home');
 const { volumeRootOf } = require('../lib/volume');
 const { renderActSummary } = require('../lib/report');
 const exec = require('../lib/exec');
-const { execute: emptyBin } = require('../lib/actions/empty-bin');
+const { execute: emptyBin, binInScope, binFolders } = require('../lib/actions/empty-bin');
 const { main } = require('../bin/pc-care');
 const { tmpHome } = require('./helpers/tmp');
 const { fakeExec } = require('./helpers/fake-exec');
@@ -22,6 +22,10 @@ const Q = { type: 'quarantine', reversible: true };
 const DEL = { type: 'delete-permanent', reversible: false };
 const NPM = { type: 'native-clean', reversible: false, command: ['npm', 'cache', 'clean', '--force'] };
 const BIN = { type: 'empty-bin', reversible: false, drive: 'C' };
+const binFor = (work) => ({ type: 'empty-bin', reversible: false, drive: path.parse(work).root[0].toUpperCase() });
+const driveRoot = (work) => [path.parse(work).root]; // a scope that holds the whole drive, so its bin is in scope
+// Home folder built from pieces: the repo's privacy test refuses literal home paths.
+const WIN_HOME = ['C:', '\\Users\\alice'].join('');
 const PS_KEY = 'powershell.exe -NoProfile -NonInteractive -Command -';
 
 // `work` stands in for a volume root (ctx.volumeRoot keeps the quarantine inside it); scope is work/scope.
@@ -400,62 +404,138 @@ test('native-clean with a path that no longer exists is skipped as gone', async 
 });
 
 test('empty-bin: win32 asks PowerShell to clear the bin (explicit id only)', { skip: process.platform !== 'win32' }, async (t) => {
-  const s = setup(t);
+  const s = setup(t, { scope: driveRoot });
   const ex = fakeExec({ [PS_KEY]: { code: 0 } });
   s.ctx.exec = ex;
-  s.approve([s.finding('fb', [], [BIN], { sizeBytes: 5000 })], ['fb']);
+  const bin = binFor(s.work);
+  s.approve([s.finding('fb', [], [bin], { sizeBytes: 5000 })], ['fb']);
   const r = await s.go();
   assert.deepEqual(r.done, ['fb']);
-  assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -DriveLetter C -Force -ErrorAction SilentlyContinue');
+  assert.equal(ex.calls[0].opts.input, `Clear-RecycleBin -DriveLetter ${bin.drive} -Force -ErrorAction SilentlyContinue`);
 });
 
 test('empty-bin: a failing PowerShell call is a skip', { skip: process.platform !== 'win32' }, async (t) => {
-  const s = setup(t);
+  const s = setup(t, { scope: driveRoot });
   s.ctx.exec = fakeExec({ [PS_KEY]: { code: 1, stderr: 'no' } });
-  s.approve([s.finding('fb', [], [BIN])], ['fb']);
+  s.approve([s.finding('fb', [], [binFor(s.work)])], ['fb']);
   assert.deepEqual((await s.go()).skipped, [{ id: 'fb', reason: 'e_native_failed' }]);
+});
+
+test('empty-bin: a run whose scope is only a folder on the drive skips the bin, whatever the plan says', { skip: process.platform !== 'win32' }, async (t) => {
+  const s = setup(t); // scope is <work>\scope, not the drive
+  const ex = fakeExec({});
+  s.ctx.exec = ex;
+  s.approve([s.finding('fb', [], [binFor(s.work)])], ['fb']);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'fb', reason: 'e_out_of_scope' }]);
+  assert.equal(ex.calls.length, 0);
 });
 
 test('empty-bin on win32 clears only the named drive: a missing or odd drive runs nothing', async () => {
   const ex = fakeExec({ [PS_KEY]: { code: 0 } });
-  const lower = await emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive: 'd' } }, { platform: 'win32', exec: ex });
+  const lower = await emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive: 'd' } }, { platform: 'win32', exec: ex, scope: ['D:\\'], home: WIN_HOME });
   assert.equal(lower.freedBytes, 5);
   assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -DriveLetter D -Force -ErrorAction SilentlyContinue');
   for (const drive of [undefined, '', 'C:', 'CD', '1', 'C; Remove-Item x', ' C', 7, null]) {
     const ex2 = fakeExec({});
     await assert.rejects(
-      emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive } }, { platform: 'win32', exec: ex2 }),
+      emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive } }, { platform: 'win32', exec: ex2, scope: ['C:\\'], home: WIN_HOME }),
       (e) => e.code === 'E_BAD_DRIVE',
       `drive ${JSON.stringify(drive)}`,
     );
     assert.equal(ex2.calls.length, 0);
   }
-  // darwin and linux have one trash per user: no drive needed
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-bin2-'));
-  try {
-    assert.equal((await emptyBin({ sizeBytes: 0, action: BIN }, { platform: 'linux', home })).freedBytes, 0);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
 });
 
-test('empty-bin on darwin clears ~/.Trash and on linux the Trash files and info folders', async (t) => {
+test('empty-bin enforces the run scope itself: win32 needs the drive root in scope, and nothing runs otherwise', async () => {
+  const act_ = (drive) => ({ sizeBytes: 1, action: { type: 'empty-bin', reversible: false, drive } });
+  const tryScope = async (scope) => {
+    const ex = fakeExec({ [PS_KEY]: { code: 0 } });
+    try {
+      await emptyBin(act_('D'), { platform: 'win32', exec: ex, scope, home: WIN_HOME });
+      return { ran: ex.calls.length };
+    } catch (e) {
+      assert.equal(ex.calls.length, 0, 'nothing may run when the bin is out of scope');
+      return { code: e.code };
+    }
+  };
+  assert.deepEqual(await tryScope(['D:\\Projects']), { code: 'E_OUT_OF_SCOPE' });
+  assert.deepEqual(await tryScope(['C:\\']), { code: 'E_OUT_OF_SCOPE' });
+  assert.deepEqual(await tryScope([]), { code: 'E_OUT_OF_SCOPE' });
+  assert.deepEqual(await tryScope(undefined), { code: 'E_OUT_OF_SCOPE' });
+  assert.deepEqual(await tryScope(['C:\\', 'D:\\Projects']), { code: 'E_OUT_OF_SCOPE' });
+  assert.deepEqual(await tryScope(['D:\\']), { ran: 1 });
+  assert.deepEqual(await tryScope(['d:']), { ran: 1 });
+  assert.deepEqual(await tryScope(['C:\\', 'D:/']), { ran: 1 });
+});
+
+test('binInScope: a bin is in scope only when its own folders are inside a scope entry, on every platform', () => {
+  const env = {};
+  const check = (platform, home, scope, drive) => binInScope({ platform, home, env, scope, drive });
+  assert.equal(check('win32', WIN_HOME, ['D:\\'], 'D'), true);
+  assert.equal(check('win32', WIN_HOME, ['d:'], 'D'), true);
+  assert.equal(check('win32', WIN_HOME, ['D:\\Projects'], 'D'), false);
+  assert.equal(check('win32', WIN_HOME, [WIN_HOME], 'C'), false);
+  assert.equal(check('win32', WIN_HOME, ['C:\\'], 'D'), false);
+  assert.equal(check('win32', WIN_HOME, [], 'D'), false);
+  assert.equal(check('win32', WIN_HOME, undefined, 'D'), false);
+  for (const [platform, home] of [['darwin', '/Users/alice'], ['linux', '/home/alice']]) {
+    assert.equal(check(platform, home, [home]), true, platform);
+    assert.equal(check(platform, home, ['/']), true, platform);
+    assert.equal(check(platform, home, [`${home}/Documents`]), false, platform);
+    assert.equal(check(platform, home, [`${home}/elsewhere`]), false, platform);
+    assert.equal(check(platform, home, []), false, platform);
+    assert.equal(check(platform, '', ['/']), false, `${platform} without a home`);
+  }
+  assert.equal(check('linux', '/home/alice', ['/home/alice/.local/share/Trash/files']), false, 'files alone: info is emptied too');
+  assert.equal(check('linux', '/home/alice', ['/home/alice/.local/share/Trash']), true);
+  assert.equal(check('darwin', '/Users/alice', ['/Users/alice/.Trash']), true);
+  assert.deepEqual(binFolders('win32', WIN_HOME, 'd'), ['D:\\$Recycle.Bin']);
+});
+
+test('empty-bin on macOS and Linux refuses a Trash outside the run scope and touches nothing', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-bin3-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  write(path.join(home, '.Trash', 'a.txt'), 'x'.repeat(10));
+  write(path.join(home, '.local', 'share', 'Trash', 'files', 'f.txt'), 'x'.repeat(5));
+  const base = { sizeBytes: 0, action: { type: 'empty-bin', reversible: false } };
+  for (const platform of ['darwin', 'linux']) {
+    for (const scope of [[path.join(home, 'elsewhere')], [], undefined]) {
+      await assert.rejects(emptyBin(base, { platform, home, scope }), (e) => e.code === 'E_OUT_OF_SCOPE', `${platform} ${JSON.stringify(scope)}`);
+    }
+  }
+  assert.ok(fs.existsSync(path.join(home, '.Trash', 'a.txt')));
+  assert.ok(fs.existsSync(path.join(home, '.local', 'share', 'Trash', 'files', 'f.txt')));
+});
+
+// Real folders need a path style that matches the host: darwin and linux paths are only real on a POSIX host.
+test('empty-bin on macOS and Linux empties a Trash that is inside scope', { skip: process.platform === 'win32' }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-bin4-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  write(path.join(home, '.Trash', 'a.txt'), 'x'.repeat(10));
+  write(path.join(home, '.local', 'share', 'Trash', 'files', 'f.txt'), 'x'.repeat(5));
+  write(path.join(home, '.local', 'share', 'Trash', 'info', 'f.txt.trashinfo'), 'y'.repeat(7));
+  const base = { sizeBytes: 0, action: { type: 'empty-bin', reversible: false } };
+  assert.equal((await emptyBin(base, { platform: 'darwin', home, scope: [home] })).freedBytes, 10);
+  assert.equal((await emptyBin(base, { platform: 'linux', home, scope: [path.join(home, '.local', 'share', 'Trash')] })).freedBytes, 12);
+});
+
+test('empty-bin on darwin clears ~/.Trash and on linux the Trash files and info folders', { skip: process.platform === 'win32' }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-bin-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   write(path.join(home, '.Trash', 'a.txt'), 'x'.repeat(10));
   write(path.join(home, '.Trash', 'dir', 'b.txt'), 'y'.repeat(20));
-  const mac = await emptyBin({ sizeBytes: 0 }, { platform: 'darwin', home });
+  const mac = await emptyBin({ sizeBytes: 0 }, { platform: 'darwin', home, scope: [home] });
   assert.equal(mac.freedBytes, 30);
   assert.deepEqual(fs.readdirSync(path.join(home, '.Trash')), []);
 
   write(path.join(home, '.local', 'share', 'Trash', 'files', 'f.txt'), 'x'.repeat(5));
   write(path.join(home, '.local', 'share', 'Trash', 'info', 'f.txt.trashinfo'), 'y'.repeat(7));
-  const lin = await emptyBin({ sizeBytes: 0 }, { platform: 'linux', home });
+  const lin = await emptyBin({ sizeBytes: 0 }, { platform: 'linux', home, scope: [home] });
   assert.equal(lin.freedBytes, 12);
   assert.deepEqual(fs.readdirSync(path.join(home, '.local', 'share', 'Trash', 'files')), []);
   assert.ok(fs.existsSync(path.join(home, '.local', 'share', 'Trash', 'info')));
 
-  const none = await emptyBin({ sizeBytes: 0 }, { platform: 'linux', home: path.join(home, 'nope') }); // no trash at all
+  const none = await emptyBin({ sizeBytes: 0 }, { platform: 'linux', home: path.join(home, 'nope'), scope: [home] }); // no trash at all
   assert.equal(none.freedBytes, 0);
 });
 

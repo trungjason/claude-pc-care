@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { startRun, runDir } = require('../lib/runs');
 const { approvePlan, loadPlan, summarizePlan } = require('../lib/plan');
+const { rollUp } = require('../lib/findings');
 const { main } = require('../bin/pc-care');
 const { tmpHome } = require('./helpers/tmp');
 
@@ -216,4 +217,21 @@ test('the dispatcher lists plan and act in its usage', async () => {
   assert.equal(await main([], c.io), 2);
   assert.match(c.err.join(''), /plan approve\|show/);
   assert.match(c.err.join(''), /\n {2}act /);
+});
+
+test('roll-ups built from a mixed category can be approved, one action type each; the by-hand one cannot', (t) => {
+  const DELP = { type: 'delete-permanent', reversible: false };
+  const small = (id, actions) => F(id, 'safe', actions, { category: 'package cache', sizeBytes: MB });
+  const members = [small('n1', [NPM]), small('n2', [NPM]), small('d1', [DELP]), small('d2', [DELP]), small('i1', []), small('i2', [])];
+  const rolled = rollUp(members);
+  assert.equal(rolled.length, 3);
+  const of = (id) => rolled.find((r) => r.members.includes(id));
+  const { approve } = setup(t, [...rolled, ...members]);
+  const native = approve([of('n1').id]);
+  assert.deepEqual(ids(native), ['n1', 'n2']);
+  assert.ok(native.items.every((i) => i.action.type === 'native-clean' && i.individuallyPicked === false));
+  const del = approve([of('d1').id]);
+  assert.deepEqual(ids(del), ['d1', 'd2']); // irreversible, but its roll-up was named
+  assert.throws(() => approve([of('i1').id]), /has no action to take/);
+  assert.deepEqual(ids(approve(['tier:safe'])).sort(), ['d1', 'd2', 'n1', 'n2']);
 });

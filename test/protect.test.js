@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isProtected, isSensitive, normalizeTarget } = require('../lib/protect');
+const { isProtected, isSensitive, isInScope, normalizeTarget } = require('../lib/protect');
 
 // Home paths are built from pieces so no personal-path literal lands in the repo (privacy test).
 const WIN_HOME = ['C:', '\\Users\\alice'].join('');
@@ -500,4 +500,19 @@ test('F1: on POSIX a trailing backslash is part of the file name, not a separato
   // `~\x` is not a home-relative path on POSIX, but is on win32
   assert.equal(isSensitive('~\\.ssh', { platform: 'linux', home: LIN_HOME, env: {} }), false);
   assert.equal(isSensitive('~\\.ssh', { platform: 'win32', home: WIN_HOME, env: WIN_ENV }), true);
+});
+
+test('isInScope: the path itself must be inside a scope entry; a bare drive letter means the drive root', () => {
+  const w = { platform: 'win32', home: WIN_HOME, env: {} };
+  assert.equal(isInScope('D:\\$Recycle.Bin', ['D:\\'], w), true);
+  assert.equal(isInScope('D:\\$Recycle.Bin', ['d:'], w), true);
+  assert.equal(isInScope('D:\\$Recycle.Bin', ['D:\\Projects'], w), false);
+  assert.equal(isInScope('D:\\Projects\\x', ['D:\\Projects'], w), true);
+  assert.equal(isInScope('D:\\$Recycle.Bin', [], w), false);
+  assert.equal(isInScope('D:\\$Recycle.Bin', undefined, w), false);
+  assert.equal(isInScope('relative', ['D:\\'], w), false);
+  const m = { platform: 'darwin', home: MAC_HOME, env: {} };
+  assert.equal(isInScope(`${MAC_HOME}/.Trash`, [MAC_HOME], m), true);
+  assert.equal(isInScope(`${MAC_HOME}/.Trash`, [`${MAC_HOME}/Documents`], m), false);
+  assert.equal(isInScope(`${MAC_HOME}/.Trash`, ['/'], m), true);
 });

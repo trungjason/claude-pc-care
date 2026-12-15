@@ -99,16 +99,39 @@ test('rollUp merges two 10 MB caches, leaves a 60 MB one', () => {
   assert.equal(rollUp([a, b])[0].id, rollUp([a, b])[0].id);
 });
 
-test('rollUp keeps the action list only when all members share one single action type', () => {
-  const q = (id) => disk({ id, sizeBytes: MB, actions: [{ type: 'quarantine', reversible: true }] });
+test('rollUp never mixes action types: one roll-up per (tier, category, action type), actions kept', () => {
+  const q = (id) => disk({ id, sizeBytes: MB, paths: [`/q/${id}`], actions: [{ type: 'quarantine', reversible: true }] });
+  const n = (id) => disk({ id, sizeBytes: MB, paths: [`/n/${id}`], actions: [{ type: 'native-clean', reversible: false, command: ['x'] }] });
+  const i = (id) => disk({ id, sizeBytes: MB, paths: [`/i/${id}`], actions: [] });
   const same = rollUp([q('a'), q('b')])[0];
   assert.deepEqual(same.actions.map((x) => x.type), ['quarantine', 'quarantine']);
-  const mixed = rollUp([q('a'), disk({ id: 'b', sizeBytes: MB, actions: [{ type: 'native-clean', reversible: false }] })])[0];
-  assert.deepEqual(mixed.actions, []);
-  const multi = rollUp([q('a'), disk({ id: 'b', sizeBytes: MB, actions: [{ type: 'quarantine', reversible: true }, { type: 'native-clean', reversible: false }] })])[0];
-  assert.deepEqual(multi.actions, []);
-  const none = rollUp([q('a'), disk({ id: 'b', sizeBytes: MB, actions: [] })])[0];
-  assert.deepEqual(none.actions, []);
+
+  const out = rollUp([q('q1'), n('n1'), i('i1'), q('q2'), n('n2'), i('i2')]);
+  assert.deepEqual(out.map((f) => f.kind), ['rollup', 'rollup', 'rollup']);
+  const byType = (t) => out.find((f) => f.members.includes(t));
+  assert.deepEqual(byType('q1').members, ['q1', 'q2']);
+  assert.deepEqual(byType('q1').actions.map((x) => x.type), ['quarantine', 'quarantine']);
+  assert.deepEqual(byType('n1').actions.map((x) => x.type), ['native-clean', 'native-clean']);
+  assert.deepEqual(byType('i1').actions, [], 'only an all-info-only roll-up has no actions');
+  assert.equal(new Set(out.map((f) => f.id)).size, 3, 'ids differ per action type');
+  assert.equal(new Set(out.map((f) => f.title)).size, 3, 'two roll-ups of one category are told apart by title');
+  for (const r of out) assert.deepEqual(validate(r), []);
+  // the id carries the action type, and stays stable
+  assert.notEqual(rollUp([q('a'), q('b')])[0].id, rollUp([n('a'), n('b')])[0].id);
+  assert.equal(rollUp([q('a'), q('b')])[0].id, rollUp([q('a'), q('b')])[0].id);
+  // a lone category keeps the plain title
+  assert.equal(same.title, '2 smaller caches items');
+});
+
+test('rollUp leaves items alone that would have to mix: a lone type, a member with several actions', () => {
+  const q = (id) => disk({ id, sizeBytes: MB, actions: [{ type: 'quarantine', reversible: true }] });
+  const n = disk({ id: 'n', sizeBytes: MB, actions: [{ type: 'native-clean', reversible: false }] });
+  assert.deepEqual(rollUp([q('a'), n]).map((f) => f.kind), ['cache', 'cache']);
+  const multi = disk({ id: 'm', sizeBytes: MB, actions: [{ type: 'quarantine', reversible: true }, { type: 'native-clean', reversible: false }] });
+  assert.deepEqual(rollUp([q('a'), q('b'), multi]).map((f) => f.id.length === 10 ? 'rollup' : f.id), ['rollup', 'm']);
+  assert.deepEqual(rollUp([q('a'), multi]).map((f) => f.id), ['a', 'm']);
+  const none = disk({ id: 'z', sizeBytes: MB, actions: [] });
+  assert.deepEqual(rollUp([q('a'), none]).map((f) => f.id), ['a', 'z']);
 });
 
 test('rollUp groups per (tier, category) and leaves a lone small item as-is', () => {
