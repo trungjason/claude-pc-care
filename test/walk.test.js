@@ -124,7 +124,7 @@ test('budget runs out mid-scan on the injected clock', async (t) => {
   };
   const r = await sizeOf(root, ctx);
   assert.equal(r.partial, true);
-  assert.ok(r.files >= 1 && r.files < 5, `files=${r.files}`);
+  assert.equal(r.files, 2); // reads: root (t=1010), then two dirs (1020, 1030); at 1030 elapsed 30 >= 25
 });
 
 test('a generous budget finishes with partial: false', async (t) => {
@@ -255,7 +255,83 @@ test('never opens file contents', async (t) => {
   assert.deepEqual(touched, []);
 });
 
-test('a very deep tree does not overflow the stack (virtual fs, 1500 levels)', async () => {
+// opendir wrapper that records every handle it hands out.
+function trackingFs(handles) {
+  return {
+    ...fs,
+    promises: {
+      ...fs.promises,
+      opendir: async (...a) => {
+        const h = await fs.promises.opendir(...a);
+        handles.push(h);
+        return h;
+      },
+    },
+  };
+}
+
+async function assertAllClosed(handles) {
+  assert.ok(handles.length > 0);
+  for (const h of handles) await assert.rejects(h.close(), { code: 'ERR_DIR_CLOSED' });
+}
+
+test('a throwing sync visitor inside a directory rejects walk and closes the handle', async (t) => {
+  const root = tmpTree(t);
+  put(root, 'd/a.bin', 1);
+  put(root, 'd/b.bin', 1);
+  const handles = [];
+  await assert.rejects(
+    walk(root, { fs: trackingFs(handles) }, (e) => { if (e.name === 'a.bin' || e.name === 'b.bin') throw new Error('visitor boom'); }),
+    { message: 'visitor boom' },
+  );
+  await assertAllClosed(handles);
+});
+
+test('a rejecting async visitor inside a directory rejects walk and closes the handle', async (t) => {
+  const root = tmpTree(t);
+  put(root, 'd/a.bin', 1);
+  const handles = [];
+  await assert.rejects(
+    walk(root, { fs: trackingFs(handles) }, async (e) => {
+      await new Promise((r) => setImmediate(r));
+      if (e.name === 'a.bin') throw new Error('async boom');
+    }),
+    { message: 'async boom' },
+  );
+  await assertAllClosed(handles);
+});
+
+test('a throwing skip predicate inside a directory rejects sizeOf and closes the handle', async (t) => {
+  const root = tmpTree(t);
+  put(root, 'd/a.bin', 1);
+  const handles = [];
+  await assert.rejects(
+    sizeOf(root, { fs: trackingFs(handles) }, { skip: (e) => { if (e.name === 'a.bin') throw new Error('skip boom'); return false; } }),
+    { message: 'skip boom' },
+  );
+  await assertAllClosed(handles);
+});
+
+test('maxDepth: an expired budget is not partial when nothing was cut', async (t) => {
+  const root = tmpTree(t);
+  put(root, 'top.bin', 1);
+  put(root, 'd/inner.bin', 10); // beyond maxDepth 1, never read, and not "cut" by the budget
+  let now = 1000;
+  const base = fs.promises.opendir;
+  const ctx = {
+    fs: { ...fs, promises: { ...fs.promises, opendir: async (...a) => { now += 10; return base(...a); } } },
+    clock: () => now,
+    scanStartedAt: 1000,
+    budgetMs: 5,
+  };
+  const r = await sizeOf(root, ctx, { maxDepth: 1 });
+  assert.equal(r.bytes, 1);
+  assert.equal(r.partial, false);
+  // maxDepth 0 reads nothing at all, so even a zero budget cuts nothing
+  assert.equal((await sizeOf(root, { fs, budgetMs: 0, scanStartedAt: Date.now() }, { maxDepth: 0 })).partial, false);
+});
+
+test('a very deep tree is sized correctly (virtual fs, 1500 levels, smoke check)', async () => {
   const DEPTH = 1500;
   const norm = (p) => p.replace(/\\/g, '/');
   const levelOf = (p) => (norm(p).length - '/root'.length) / 2; // dirs are /root/d/d/...
