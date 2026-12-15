@@ -516,3 +516,68 @@ test('isInScope: the path itself must be inside a scope entry; a bare drive lett
   assert.equal(isInScope(`${MAC_HOME}/.Trash`, [`${MAC_HOME}/Documents`], m), false);
   assert.equal(isInScope(`${MAC_HOME}/.Trash`, ['/'], m), true);
 });
+
+// ---- Task 11 follow-up F1: 8.3 short names ----
+
+test('F1 (short names): a short-name spelling of a protected folder is protected on any host', () => {
+  for (const p of [
+    'C:\\WINDOW~1\\System32\\drivers',
+    'C:\\WINDOW~1',
+    'C:\\PROGRA~1\\OldApp',
+    'C:\\PROGRA~2\\OldApp\\bin',
+    'c:\\progra~1\\oldapp',
+    WIN_HOME.replace('alice', 'ALICE~1') + '\\Documents\\a.docx',
+    'C:\\Windows\\SYSTEM~1\\x',
+  ]) {
+    assert.equal(prot('win32', p, { scope: ['C:\\'] }).protected, true, p);
+  }
+});
+
+test('F1 (short names): an unresolvable short name is never an allow, even in a harmless-looking place', () => {
+  // The folder does not exist (or this host is not Windows), so the short name cannot be mapped to a real one.
+  const r = prot('win32', 'C:\\NOSUCH~1\\cache\\x', { scope: ['C:\\'] });
+  assert.equal(r.protected, true);
+  assert.match(r.reason, /short/i);
+  assert.equal(prot('win32', 'C:\\data\\FILE~1.TMP', { scope: ['C:\\'] }).protected, true);
+  // The same path with an ordinary name is fine.
+  assert.equal(prot('win32', 'C:\\data\\cache\\x', { scope: ['C:\\'] }).protected, false);
+});
+
+test('F1 (short names): trailing dots and spaces in a segment are ignored, as Windows does', () => {
+  for (const p of ['C:\\Windows .\\System32\\x', 'C:\\Windows...\\x', 'C:\\Program Files.\\OldApp', 'C:\\Windows \\x', 'C:\\Windows\\System32. \\x']) {
+    assert.equal(prot('win32', p, { scope: ['C:\\'] }).protected, true, p);
+  }
+  assert.equal(prot('win32', 'C:\\data\\cache. \\x', { scope: ['C:\\'] }).protected, false);
+});
+
+test('F1 (short names): non-Windows platforms are untouched by the short-name rule', () => {
+  assert.equal(prot('linux', '/var/tmp/FILE~1/x', { scope: ['/var/tmp'] }).protected, false);
+  assert.equal(prot('darwin', MAC_HOME + '/.cache/A~1/x', { scope: [MAC_HOME + '/.cache'] }).protected, false);
+});
+
+test('F1 (short names): a real short-name spelling resolves to the long path and keeps working (the temp folder case)', { skip: process.platform !== 'win32' }, (t) => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-short-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const long = path.join(dir, 'a-rather-long-folder-name');
+  fs.mkdirSync(long);
+  fs.writeFileSync(path.join(long, 'f.txt'), 'x');
+  let short;
+  try {
+    short = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${long}") do @echo %~sI`], { encoding: 'utf8' }).trim();
+  } catch {
+    t.skip('cannot ask for a short name here');
+    return;
+  }
+  if (!/~\d/.test(short)) {
+    t.skip('8.3 names are not generated on this volume');
+    return;
+  }
+  const o = { platform: 'win32', home: dir, env: {}, scope: [dir] };
+  // Resolves to a folder inside scope: allowed, as %TEMP% (often a short path) must keep working.
+  assert.equal(isProtected(path.join(short, 'f.txt'), o).protected, false);
+  assert.equal(isProtected(path.join(short, 'gone.txt'), o).protected, false);
+  // The real Windows folder under its short name is still refused.
+  const sys = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${process.env.SystemRoot}") do @echo %~sI`], { encoding: 'utf8' }).trim();
+  assert.equal(isProtected(path.join(sys, 'System32'), { ...o, scope: ['C:\\'] }).protected, true);
+});

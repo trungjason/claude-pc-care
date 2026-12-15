@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { listPrograms, listProgramsDetailed, scanPrograms, scanProgramsDetailed, splitCommand, REGISTRY_SCRIPT, RUNNING_SCRIPT } = require('../lib/scan/disk/programs');
+const { listPrograms, listProgramsDetailed, scanPrograms, scanProgramsDetailed, splitCommand, allowFor, REGISTRY_SCRIPT, RUNNING_SCRIPT } = require('../lib/scan/disk/programs');
 const { lastUsed, answeredSources, decodeUserAssist, filetimeToMs, USERASSIST_SCRIPT } = require('../lib/scan/disk/lastused');
 const { validate } = require('../lib/findings');
 const { isProtected } = require('../lib/protect');
@@ -314,7 +314,7 @@ test('win32: executables are found two levels below the install folder, the Disp
   const { ctx } = mk('win32', { files, exec: winExec({ registry }) });
   const [p] = await listPrograms(ctx);
   assert.deepEqual(p.executables, ['C:\\Apps\\Deep\\bin\\deep.exe', 'C:\\Apps\\Deep\\aaa.exe', 'C:\\Apps\\Deep\\app-1.2\\deep2.exe']);
-  assert.equal(p.executablesPartial, undefined);
+  assert.equal(p.executablesPartial, true); // hidden.exe sits one level deeper than the search goes: known to exist, not listed
 });
 
 test('win32: a cut-off or unreadable folder marks the program as partially discovered', async () => {
@@ -1040,4 +1040,122 @@ test('never throws when a tool is missing, slow or prints junk, on every platfor
   assert.deepEqual(await listPrograms(ctx), []);
   assert.equal((await listProgramsDetailed(ctx)).complete, false);
   assert.deepEqual(await lastUsed({ name: 'x' }, ctx), NO_RECORD);
+});
+
+// ---------------------------------------------------------------- Task 11 follow-ups (F2, F3, F4)
+
+test('F2: an uninstaller path Windows may read differently is refused (short name, trailing dot or space, stream)', () => {
+  const allow = { roots: ['C:\\Program Files', 'C:\\Apps\\Foo'], deny: ['C:\\Windows'] };
+  const good = splitCommand('"C:\\Program Files\\Foo\\unins000.exe" /S', allow);
+  assert.equal(good.command.length, 2);
+  for (const bad of [
+    '"C:\\PROGRA~1\\Foo\\unins000.exe" /S',
+    '"C:\\Program Files\\FOOSTU~1\\unins000.exe" /S',
+    '"C:\\Program Files\\Foo.\\unins000.exe" /S',
+    '"C:\\Program Files\\Foo \\unins000.exe" /S',
+    '"C:\\Program Files\\Foo. \\unins000.exe"',
+    '"C:\\Program Files\\Foo.\\..\\Foo\\unins000.exe"', // the odd segment is refused even though `..` removes it
+    '"C:\\Program Files\\Foo\\unins000.exe:stream.exe"',
+    '"C:\\Program Files\\Foo:ads\\unins000.exe"',
+    '"C:\\Program Files\\Foo\\unins000.exe::$DATA.exe"',
+    '"C:\\Apps\\Foo\\..\\Foo.\\unins000.exe"',
+  ]) {
+    const r = splitCommand(bad, allow);
+    assert.equal(r.command, undefined, bad);
+    assert.ok(r.why, bad);
+  }
+  // `..` and `.` segments that resolve away are still fine, as before
+  assert.ok(splitCommand('"C:\\Program Files\\x\\..\\Foo\\unins000.exe"', allow).command);
+  assert.ok(splitCommand('\\\\srv\\share\\Foo\\unins000.exe', { roots: ['\\\\srv\\share\\Foo'], deny: [] }).command);
+});
+
+test('F2: an install folder is an allow-root only if it passes the same checks and is not a volume root or under the system root', async () => {
+  const ctx = { env: { SystemRoot: 'C:\\Windows' }, home: HOMES.win32 };
+  const roots = (dir) => allowFor(ctx, dir).roots.map((r) => r.toLowerCase());
+  assert.ok(roots('C:\\Apps\\Foo').includes('c:\\apps\\foo'));
+  for (const bad of ['C:\\', 'C:', 'D:\\', 'C:\\Windows', 'C:\\Windows\\Fake', 'c:\\windows\\system32\\x', 'C:\\Apps\\FOO~1', 'C:\\Apps\\Foo.', 'C:\\Apps\\Foo ', 'C:\\Apps\\Foo:ads', 'C:\\Apps:x\\Foo']) {
+    assert.ok(!roots(bad).includes(bad.toLowerCase()), bad);
+  }
+  // the fixed roots are unchanged
+  assert.ok(roots('C:\\Windows').includes('c:\\program files'));
+  assert.deepEqual(allowFor(ctx, undefined).deny.map((d) => d.toLowerCase()), ['c:\\windows']);
+  // and through the listing: an uninstaller inside a short-name install folder gets no command
+  const registry = [row({ name: 'Short Folder', installLocation: 'C:\\Apps\\SHORTF~1', uninstallString: '"C:\\Apps\\SHORTF~1\\unins000.exe" /S' })];
+  const { ctx: c } = mk('win32', { exec: winExec({ registry }) });
+  const [p] = await listPrograms(c);
+  assert.equal(p.uninstall, undefined);
+  assert.ok(p.uninstallWhy);
+});
+
+test('F3: a user with no HKCU Uninstall key is normal: the script tests the key before reading it and does not count it as missing', () => {
+  const lines = REGISTRY_SCRIPT.split('\n');
+  const hkcu = "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+  assert.ok(REGISTRY_SCRIPT.includes(hkcu));
+  // every key is tested with Test-Path before Get-ItemProperty sees it, and the unreadable-key count stays in the envelope
+  const read = lines.find((l) => /Get-ItemProperty/.test(l));
+  assert.match(read, /-ErrorVariable regErrors/);
+  assert.doesNotMatch(read, /HKCU|HKLM/); // the paths come from the tested list, not typed into the read
+  assert.ok(lines.some((l) => /Test-Path/.test(l) && /\$paths/.test(l)), 'existing keys are filtered with Test-Path');
+  // only the two machine-wide hives count as missing
+  const missingLine = lines.find((l) => /^\$missing\s*=/.test(l));
+  assert.match(missingLine, /HKLM|\$machine/);
+  assert.doesNotMatch(missingLine, /HKCU|\$user/);
+  // an empty path list is never handed to Get-ItemProperty
+  assert.match(read, /\$paths\.Count/);
+  assert.ok(lines.every((l) => !/[{,|(]\s*$/.test(l)), 'no line ends mid-statement');
+});
+
+test('F3: the envelope is read as before: errors still mark the list incomplete, a clean answer is complete', async () => {
+  const clean = mk('win32', { exec: winExec({ registry: [row({ name: 'Solo App' })], errors: 0, missing: 0 }) });
+  assert.equal((await listProgramsDetailed(clean.ctx)).complete, true);
+  const unreadable = mk('win32', { exec: winExec({ registry: [row({ name: 'Solo App' })], errors: 1, missing: 0 }) });
+  const d = await listProgramsDetailed(unreadable.ctx);
+  assert.equal(d.complete, false);
+  assert.deepEqual(d.failed, ['registry']);
+});
+
+const PARTIAL_DIR = 'C:\\Apps\\Quiet';
+const PARTIAL_FILES = { ...QUIET_FILES, 'C:\\Apps\\Quiet\\bin\\x.dll': 1 };
+const PARTIAL_FS = { denied: ['C:\\Apps\\Quiet\\bin'] };
+
+test('F4: with partly discovered executables, a path-based UserAssist record is a low-confidence finding that says so', async () => {
+  const ua = [{ n: rot13('C:\\Apps\\Quiet\\quiet.exe'), t: filetime(ago(400)) }];
+  const { findings } = await winScan([QUIET], { userAssist: ua, files: PARTIAL_FILES, fsOpts: PARTIAL_FS });
+  assert.equal(findings.length, 1);
+  const f = findings[0];
+  assert.equal(f.confidence, 'low');
+  assert.equal(f.lastUsedSource, 'userassist');
+  assert.match(f.title, /confidence: low/);
+  assert.ok(f.reasons.some((r) => /some of (the program's|its) files could not be checked/i.test(r)), f.reasons.join(' | '));
+  assert.ok(f.reasons.some((r) => /confidence low/.test(r)));
+  assert.deepEqual(validate(f), []);
+  // control: the same record with every executable found keeps medium confidence and no such reason
+  const whole = await winScan([QUIET], { userAssist: ua, files: QUIET_FILES });
+  assert.equal(whole.findings[0].confidence, 'medium');
+  assert.ok(!whole.findings[0].reasons.some((r) => /could not be checked/i.test(r)));
+});
+
+test('F4: with partly discovered executables, a stale record that is not a path-based UserAssist match gives no finding', async () => {
+  // a UserAssist entry known only by exe name
+  const byName = [{ n: rot13('quiet.exe'), t: filetime(ago(400)) }];
+  assert.equal((await winScan([QUIET], { userAssist: byName, files: QUIET_FILES })).findings.length, 1, 'control: without the cut-off it is a finding');
+  assert.deepEqual((await winScan([QUIET], { userAssist: byName, files: PARTIAL_FILES, fsOpts: PARTIAL_FS })).findings, []);
+  // an old Prefetch record
+  const pf = { 'C:\\Windows\\Prefetch\\QUIET.EXE-AB12CD34.pf': { size: 1, mtimeMs: ago(400) } };
+  const pfOnly = { userAssist: [], files: { ...PARTIAL_FILES, ...pf }, fsOpts: PARTIAL_FS };
+  assert.deepEqual((await winScan([QUIET], pfOnly)).findings, []);
+  assert.equal((await winScan([QUIET], { userAssist: [], files: { ...QUIET_FILES, ...pf } })).findings.length, 1, 'control');
+});
+
+test('F4: an executable in a folder deeper than the searched levels also marks discovery as partial', async () => {
+  const files = { 'C:\\Apps\\Deep\\deepmain.exe': 1, 'C:\\Apps\\Deep\\a\\b\\c\\hidden.exe': 1 };
+  const registry = [row({ name: 'Deep', installLocation: 'C:\\Apps\\Deep' })];
+  const { ctx } = mk('win32', { files, exec: winExec({ registry }) });
+  const [p] = await listPrograms(ctx);
+  assert.deepEqual(p.executables, ['C:\\Apps\\Deep\\deepmain.exe']);
+  assert.equal(p.executablesPartial, true);
+  // dll-only deep folders and a plain tree stay complete
+  const tidy = mk('win32', { files: { 'C:\\Apps\\Deep\\deepmain.exe': 1, 'C:\\Apps\\Deep\\a\\b\\c\\lib.dll': 1, 'C:\\Apps\\Deep\\a\\b\\d.exe': 1 }, exec: winExec({ registry }) });
+  const [q] = await listPrograms(tidy.ctx);
+  assert.equal(q.executablesPartial, undefined);
 });
