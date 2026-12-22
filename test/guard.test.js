@@ -383,7 +383,7 @@ test('hook is internal: not in the usage text', async () => {
 test('the act prompt lists a no-quarantine delete under Irreversible', (t) => {
   const g = setup(t);
   g.approve('f1');
-  fs.appendFileSync(path.join(runDir(g.env, g.run.id), 'actions.jsonl'), JSON.stringify({ runId: g.run.id, findingId: 'f1', outcome: 'skipped', reason: 'no-quarantine' }) + '\n');
+  fs.appendFileSync(path.join(runDir(g.env, g.run.id), 'actions.jsonl'), JSON.stringify({ runId: g.run.id, findingId: 'f1', outcome: 'skipped', reason: 'no-quarantine', paths: readPlan(g.env, g.run.id).items[0].paths }) + '\n');
   approvePlan({ env: g.env, sessionId: 'A', selectors: ['f1@delete-permanent'], now: NOW });
   const r = g.ask(g.shell(g.cli('act --session A')));
   assert.equal(decision(r), 'ask');

@@ -128,7 +128,7 @@ const DEL = { type: 'delete-permanent', reversible: false };
 
 // A line of the run's own actions.jsonl, as act writes it.
 function record(env, runId, findingId, reason, extra) {
-  const line = { at: NOW.toISOString(), runId, findingId, action: 'quarantine', outcome: reason ? 'skipped' : 'done', ...(reason ? { reason } : {}), ...extra };
+  const line = { at: NOW.toISOString(), runId, findingId, action: 'quarantine', outcome: reason ? 'skipped' : 'done', ...(reason ? { reason } : {}), paths: [`/x/${findingId}`], ...extra };
   fs.appendFileSync(path.join(runDir(env, runId), 'actions.jsonl'), JSON.stringify(line) + '\n');
 }
 
@@ -310,6 +310,18 @@ test('<id>@delete-permanent is accepted after the skip, as an irreversible item 
   const plan = approve(['alt@delete-permanent']);
   assert.deepEqual(plan.items.map((i) => [i.action, i.selector, i.individuallyPicked]), [[DEL, 'alt@delete-permanent', true]]);
   assert.match(summarizePlan(plan), /^Irreversible\n {2}delete-permanent /);
+});
+
+test('<id>@delete-permanent needs a record that holds exactly the finding\'s current paths, in any order', (t) => {
+  const two = () => setup(t, [F('alt', 'check', [Q], { paths: ['/x/a', '/x/b'] })]);
+  for (const paths of [undefined, [], 'x', ['/x/a'], ['/x/a', '/x/c'], ['/x/a', '/x/b', '/x/c']]) {
+    const { env, run, approve } = two();
+    record(env, run.id, 'alt', 'no-quarantine', { paths });
+    assert.throws(() => approve(['alt@delete-permanent']), REFUSED, JSON.stringify(paths));
+  }
+  const { env, run, approve } = two();
+  record(env, run.id, 'alt', 'no-quarantine', { paths: ['/x/b', '/x/a'] });
+  assert.equal(approve(['alt@delete-permanent']).items[0].action.type, 'delete-permanent');
 });
 
 test('a tier pick or a roll-up id never turns a skipped item into delete-permanent', (t) => {

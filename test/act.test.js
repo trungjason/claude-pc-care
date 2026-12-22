@@ -54,7 +54,7 @@ function setup(t, { scope, extraCtx, now = NOW } = {}) {
 
 // What act writes when it could not quarantine an item.
 const actionsFile = (s) => path.join(runDir(s.env, s.run.id), 'actions.jsonl');
-const recordNoQuarantine = (s, findingId) => fs.appendFileSync(actionsFile(s), JSON.stringify({ runId: s.run.id, findingId, outcome: 'skipped', reason: 'no-quarantine' }) + '\n');
+const recordNoQuarantine = (s, findingId, tried) => fs.appendFileSync(actionsFile(s), JSON.stringify({ runId: s.run.id, findingId, outcome: 'skipped', reason: 'no-quarantine', paths: tried }) + '\n');
 
 // fs on which no quarantine folder can be made.
 const noQuarantineFs = () => {
@@ -318,7 +318,7 @@ test('act replays the selector: a hand-edited plan cannot switch action, gating 
 test('the alternate action picked with <id>@<type> is the one act runs', async (t) => {
   const s = setup(t);
   const a = write(path.join(s.dir, 'a.txt'), 'x'.repeat(100));
-  recordNoQuarantine(s, 'fa');
+  recordNoQuarantine(s, 'fa', [a]);
   s.approve([s.finding('fa', [a], [Q, DEL])], ['fa@delete-permanent']);
   const noStat = Object.create(fs);
   noStat.statfsSync = undefined;
@@ -634,7 +634,7 @@ test('act refuses a delete-permanent plan whose no-quarantine record is missing 
   ]) {
     const s = setup(t);
     const a = write(path.join(s.dir, 'a.txt'));
-    recordNoQuarantine(s, 'fa');
+    recordNoQuarantine(s, 'fa', [a]);
     s.approve([s.finding('fa', [a], [Q])], ['fa@delete-permanent']);
     tamper(s);
     const r = await s.go();
@@ -646,9 +646,74 @@ test('act refuses a delete-permanent plan whose no-quarantine record is missing 
 test('the no-quarantine delete is still subject to the protected-path and scope rules', async (t) => {
   const s = setup(t);
   const outside = write(path.join(s.work, 'elsewhere', 'a.txt'));
-  recordNoQuarantine(s, 'fa');
+  recordNoQuarantine(s, 'fa', [outside]);
   s.approve([s.finding('fa', [outside], [Q])], ['fa@delete-permanent']);
   const r = await s.go();
   assert.deepEqual(r.skipped, [{ id: 'fa', reason: 'protected: outside the run scope' }]);
   assert.ok(fs.existsSync(outside));
+});
+
+// one item, two paths: the first finds nowhere to hold it, the second fails as told by `second`
+const mixedFs = (first, second) => {
+  const f = Object.create(noQuarantineFs());
+  let current = '';
+  f.lstatSync = (p, ...rest) => {
+    const name = path.basename(String(p));
+    if (name === first || name === second.name) current = name;
+    return fs.lstatSync(p, ...rest);
+  };
+  const deny = f.mkdirSync;
+  f.mkdirSync = (p, ...rest) => (current === first ? deny(p, ...rest) : fs.mkdirSync(p, ...rest));
+  f.renameSync = (from, to) => {
+    if (path.basename(String(from)) === second.name) throw Object.assign(new Error('held'), { code: second.code });
+    return fs.renameSync(from, to);
+  };
+  return f;
+};
+
+test('an item whose paths failed for different reasons is not no-quarantine: nothing unlocks', async (t) => {
+  for (const [code, reason] of [['EBUSY', 'in-use'], ['EPERM', 'no-permission']]) {
+    const s = setup(t);
+    const a = write(path.join(s.dir, 'a.txt'));
+    const b = write(path.join(s.dir, 'b.txt'));
+    s.ctx.fs = mixedFs('a.txt', { name: 'b.txt', code });
+    const finding = s.finding('fm', [a, b], [Q]);
+    s.approve([finding]);
+    const r = await s.go();
+    assert.deepEqual(r.skipped, [{ id: 'fm', reason }]);
+    assert.ok(fs.existsSync(a) && fs.existsSync(b));
+    assert.throws(() => s.approve([finding], ['fm@delete-permanent']), /only offered after act skipped/);
+  }
+});
+
+test('the no-quarantine skip records the paths that were tried, and unlocks only that same set', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const b = write(path.join(s.dir, 'b.txt'));
+  const c = write(path.join(s.dir, 'c.txt'));
+  s.ctx.fs = noQuarantineFs();
+  const finding = s.finding('fm', [a, b], [Q]);
+  s.approve([finding]);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'fm', reason: 'no-quarantine' }]);
+  assert.deepEqual(s.lines(actionsFile(s)).at(-1).paths, [a, b]);
+  // a rescan in the same run adds a path under the same id: refused at approval
+  assert.throws(() => s.approve([s.finding('fm', [a, b, c], [Q])], ['fm@delete-permanent']), /only offered after act skipped/);
+  // and at replay, when the path arrives after approval
+  s.approve([finding], ['fm@delete-permanent']);
+  fs.writeFileSync(path.join(runDir(s.env, s.run.id), 'findings.json'), JSON.stringify({ findings: [s.finding('fm', [a, b, c], [Q])] }));
+  assert.deepEqual((await s.go()).skipped, [{ id: 'fm', reason: 'plan-mismatch' }]);
+  assert.ok([a, b, c].every((p) => fs.existsSync(p)));
+});
+
+test('a path dropped before the try is not in the record, so the set differs and stays locked', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a.txt'));
+  const b = write(path.join(s.dir, 'b.txt'));
+  s.ctx.fs = noQuarantineFs();
+  const finding = s.finding('fm', [a, b], [Q]);
+  s.approve([finding]);
+  fs.rmSync(b);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'fm', reason: 'no-quarantine' }]);
+  assert.deepEqual(s.lines(actionsFile(s)).at(-1).paths, [a]);
+  assert.throws(() => s.approve([finding], ['fm@delete-permanent']), /only offered after act skipped/);
 });
