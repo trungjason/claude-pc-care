@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { startRun, runDir } = require('../lib/runs');
-const { approvePlan, loadPlan, summarizePlan } = require('../lib/plan');
+const { approvePlan, loadPlan, summarizePlan, evaluateSelection } = require('../lib/plan');
 const { rollUp } = require('../lib/findings');
 const { main } = require('../bin/pc-care');
 const { tmpHome } = require('./helpers/tmp');
@@ -234,4 +234,37 @@ test('roll-ups built from a mixed category can be approved, one action type each
   assert.deepEqual(ids(del), ['d1', 'd2']); // irreversible, but its roll-up was named
   assert.throws(() => approve([of('i1').id]), /has no action to take/);
   assert.deepEqual(ids(approve(['tier:safe'])).sort(), ['d1', 'd2', 'n1', 'n2']);
+});
+
+test('V1: a roll-up id over items that cannot be undone, or that need their own id, is refused and names them', (t) => {
+  const roll = (id, tier, members) => ({ ...F(id, tier, [Q]), kind: 'rollup', members: members.map((m) => m.id), paths: [] });
+  for (const [name, members] of [
+    ['docker prune', [F('a', 'check', [DOCKER]), F('b', 'check', [DOCKER])]],
+    ['uninstall', [F('a', 'yours', [{ type: 'uninstall', reversible: false }]), F('b', 'yours', [{ type: 'uninstall', reversible: false }])]],
+    ['empty-bin', [F('a', 'safe', [{ type: 'empty-bin', reversible: false }]), F('b', 'safe', [{ type: 'empty-bin', reversible: false }])]],
+    ['own id', [F('a', 'check', [Q], { needsOwnId: true }), F('b', 'check', [Q], { needsOwnId: true })]],
+  ]) {
+    const { approve } = setup(t, [roll('roll1', members[0].tier, members), ...members]);
+    assert.throws(() => approve(['roll1']), /roll1 .*name the items.*\ba, b\b/, name);
+    assert.deepEqual(ids(approve(['a'])), ['a'], name);
+  }
+});
+
+test('V2: a tier pick leaves out what needs its own id, and names it', async (t) => {
+  // started by the real clock, so that the CLI below finds it open
+  const { env, approve } = setup(t, [F('mine', 'check', [Q], { needsOwnId: true }), F('old1', 'check', [Q])], new Date());
+  assert.deepEqual(ids(approve(['tier:check'])), ['old1']);
+  assert.deepEqual(ids(approve(['tier:check', 'mine'])).sort(), ['mine', 'old1']);
+  const out = [];
+  const code = await main(['plan', 'approve', '--session', 's1', 'tier:check'], { env, stdout: { write: (s) => out.push(s) }, stderr: { write: () => {} } });
+  assert.equal(code, 0);
+  assert.match(out.join(''), /Left out: title-mine \[mine\] \(.*name its id/);
+});
+
+test('V1: replaying a roll-up selector on an item that must be named is refused (what act checks)', () => {
+  const m = F('a', 'check', [DOCKER]);
+  const roll = { ...F('roll1', 'check', [DOCKER]), kind: 'rollup', members: ['a'] };
+  const ev = evaluateSelection(m, 'roll1', new Map([[m.id, m], [roll.id, roll]]));
+  assert.equal(ev.ok, false);
+  assert.match(ev.error, /own id/);
 });

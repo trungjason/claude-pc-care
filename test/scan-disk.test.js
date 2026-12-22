@@ -328,3 +328,231 @@ test('the usage text documents the <id>@<action> selector', async () => {
   assert.match(c.err.join(''), /report/);
   assert.match(c.err.join(''), /<id>@<action>/);
 });
+
+// ---------------------------------------------------------------- fix round 1
+
+const { approvePlanDetailed } = require('../lib/plan');
+const { startRun: openRunFor, runDir } = require('../lib/runs');
+const { spawnSync } = require('child_process');
+
+
+// Every scanner stubbed except the named ones, which run for real.
+const real = (...names) => Object.fromEntries(Object.entries(only({})).filter(([k]) => !names.includes(k)));
+
+const ROT = (s) => s.replace(/[a-z]/gi, (c) => String.fromCharCode(((c.charCodeAt(0) - (c <= 'Z' ? 65 : 97) + 13) % 26) + (c <= 'Z' ? 65 : 97)));
+const FILETIME = (ms) => String((BigInt(ms) + 11644473600000n) * 10000n);
+const program = (name, dir) => ({ key: name, name, publisher: 'Contoso', version: '1.0', installDate: '20240101', installLocation: dir, estimatedSize: 1000, uninstallString: `"${dir}\\unins000.exe"`, displayIcon: `${dir}\\${name}.exe,0` });
+// Registry, UserAssist and running processes answer; everything else does not.
+function winExec(rows, { userAssist = [], userAssistFails = false } = {}) {
+  return fakeExec((cmd, args, opts) => {
+    const s = String(opts.input || '');
+    if (cmd === 'powershell.exe' && s.includes('UserAssist')) {
+      if (userAssistFails) throw new Error('not answered');
+      return { stdout: JSON.stringify(userAssist) };
+    }
+    if (cmd === 'powershell.exe' && s.includes('Win32_Process')) return { stdout: JSON.stringify(['C:\\Windows\\System32\\svchost.exe']) };
+    if (cmd === 'powershell.exe' && s.includes('Uninstall')) return { stdout: JSON.stringify({ rows, errors: 0, missing: 0 }) };
+    throw new Error('not answered in this test');
+  });
+}
+
+test('I2: two small build outputs under Documents keep their own ids, and a tier pick names them', async (t) => {
+  const files = {};
+  for (const name of ['one', 'two']) {
+    const root = H(`Documents\\${name}`);
+    for (const rel of ['package.json', 'package-lock.json']) files[`${root}\\${rel}`] = { size: 10, mtimeMs: OLD };
+    files[`${root}\\node_modules\\dep\\i.js`] = { size: 20 * MB, mtimeMs: OLD };
+  }
+  const dirMtimes = { [H('Documents\\one')]: OLD, [H('Documents\\two')]: OLD };
+  const ctx = ctxFor({ exec: winExec([]), fs: memFs(files, { platform: 'win32', dirMtimes }) });
+  const r = await scanDisk(ctx, { scanners: real('buildOutput') });
+  assert.equal(r.findings.length, 2);
+  assert.ok(r.findings.every((x) => x.kind === 'build-output' && x.needsOwnId));
+  const out = renderDisk({ scope: ['C:\\'], ...r });
+  for (const x of r.findings) assert.ok(out.includes(`[${x.id}]`));
+
+  const env = { PC_CARE_HOME: tmpHome(t) };
+  const run = openRunFor({ env, sessionId: 's1', skill: 'disk-cleanup', scope: ['C:\\'], now: NOW });
+  fs.writeFileSync(path.join(runDir(env, run.id), 'findings.json'), JSON.stringify(r));
+  assert.throws(() => approvePlanDetailed({ env, sessionId: 's1', selectors: ['tier:check'], now: NOW }), (e) => r.findings.every((x) => e.message.includes(x.id)));
+});
+
+test('I3: a large file whose only other copy sits in a program folder is not offered next to the uninstall', async () => {
+  const dir = 'D:\\Work\\Foo';
+  const size = 2 * 2 ** 30;
+  const files = {
+    'D:\\Stuff\\lib.pak': { size, mtimeMs: OLD },
+    [`${dir}\\lib.pak`]: { size, mtimeMs: OLD },
+    [`${dir}\\Foo.exe`]: { size: 10, mtimeMs: OLD },
+  };
+  const exec = winExec([program('Foo', dir)], { userAssist: [{ n: ROT(`${dir}\\Foo.exe`), t: FILETIME(OLD) }] });
+  const ctx = ctxFor({ exec, scope: ['D:\\'], fs: memFs(files, { platform: 'win32' }) });
+  const r = await scanDisk(ctx, { scanners: real('programs', 'largeFiles') });
+  assert.deepEqual(r.findings.map((x) => x.kind), ['program']);
+  assert.ok(r.notes.some((x) => /large file.*held back/i.test(x)), r.notes.join('|'));
+});
+
+test('I3: any other offered finding with actions counts, and a duplicate kept in a program folder is dropped', async () => {
+  const files = { [H('cachedir\\x.bin')]: { size: 7000, mtimeMs: OLD } };
+  const scanners = only({
+    caches: { findings: [f('cache', [H('cachedir')], { id: 'c' })] },
+    largeFiles: { findings: [f('large-file', [H('a.iso')], { id: 'same', sizeBytes: 7000 })] },
+    programs: { findings: [f('program', ['C:\\Work\\Foo'], { id: 'prog' })] },
+    duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\Work\\Foo\\a')] },
+  });
+  const r = await scanDisk(ctxFor({ files }), { scanners });
+  assert.deepEqual(ids(r), ['c', 'prog']);
+});
+
+test('I4: a failed UserAssist query is said, and the scan is partial', async () => {
+  const ctx = ctxFor({ exec: winExec([program('Foo', 'D:\\Work\\Foo')], { userAssistFails: true }), scope: ['D:\\'] });
+  const r = await scanDisk(ctx, { scanners: real('programs') });
+  assert.equal(r.partial, true);
+  assert.ok(r.notes.some((x) => /UserAssist/.test(x)), r.notes.join('|'));
+});
+
+const downloadsRun = async (over) => scanDisk(ctxFor(over), { scanners: real('downloads') });
+
+test('I4: an unreadable Downloads folder is said; a missing one is not a failure', async () => {
+  const bad = await downloadsRun({ fs: memFs(FILES, { platform: 'win32', denied: [H('Downloads')] }) });
+  assert.equal(bad.partial, true);
+  assert.ok(bad.notes.some((x) => /Downloads folder could not be read/.test(x)), bad.notes.join('|'));
+  const none = await downloadsRun({});
+  assert.deepEqual([none.partial, none.notes], [false, []]);
+});
+
+test('I4: a downloads scan that breaks is said', async () => {
+  const base = memFs(FILES, { platform: 'win32' });
+  const r = await downloadsRun({ fs: { promises: { ...base.promises, readdir: async () => null } } });
+  assert.equal(r.partial, true);
+  assert.ok(r.notes.some((x) => /^Old downloads scan failed:/.test(x)), r.notes.join('|'));
+});
+
+test('I4: docker: not installed is silent, not running is a note, a timeout or refusal is partial', async () => {
+  const run = async (res) => {
+    const exec = fakeExec((cmd, args) => (args[0] === 'context' ? { stdout: 'npipe:////./pipe/docker_engine\n' } : res));
+    const r = await scanDisk(ctxFor({ exec }), { scanners: real('docker') });
+    return [r.partial, r.notes.filter((x) => /Docker/.test(x)).length];
+  };
+  assert.deepEqual(await run({ code: -1, error: 'ENOENT' }), [false, 0]);
+  assert.deepEqual(await run({ code: 1, stderr: 'error during connect: open //./pipe/docker_engine: The system cannot find the file specified.' }), [false, 1]);
+  assert.deepEqual(await run({ code: -1, timedOut: true }), [true, 1]);
+  assert.deepEqual(await run({ code: 1, stderr: 'permission denied while trying to connect to the Docker daemon socket' }), [true, 1]);
+  assert.deepEqual(await run({ code: 0, stdout: 'junk' }), [true, 1]);
+  const absent = await scanDisk(ctxFor({ exec: fakeExec(() => ({ code: -1, error: 'ENOENT' })) }), { scanners: real('docker') });
+  assert.deepEqual([absent.partial, absent.notes], [false, []]);
+  const silentContext = await scanDisk(ctxFor({ exec: fakeExec(() => ({ code: -1, timedOut: true })) }), { scanners: real('docker') });
+  assert.equal(silentContext.partial, true);
+});
+
+test('I4: a system query that fails or a system scan that breaks is said', async () => {
+  const late = await scanDisk(ctxFor({ isAdmin: true, exec: fakeExec(() => ({ code: -1, timedOut: true })), files: { 'C:\\Windows\\WinSxS\\a': 1 } }), { scanners: real('system') });
+  assert.equal(late.partial, true);
+  assert.ok(late.notes.some((x) => /System Restore/.test(x)), late.notes.join('|'));
+  assert.ok(late.notes.some((x) => /WinSxS/.test(x)), late.notes.join('|'));
+  const env = new Proxy({}, { get: () => { throw new Error('bad env'); }, ownKeys: () => { throw new Error('bad env'); } });
+  const broken = await scanDisk(ctxFor({ env }), { scanners: real('system') });
+  assert.equal(broken.partial, true);
+  assert.ok(broken.notes.some((x) => /^System files scan failed: bad env/.test(x)), broken.notes.join('|'));
+});
+
+test('I4: a caches.json entry that fails is named', async () => {
+  const base = memFs({ [H('AppData\\Local\\Temp\\a')]: 5, [H('AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\a')]: 5 }, { platform: 'win32' });
+  const broken = /(\\|\/)(Temp|User Data)$/i;
+  const fs_ = { promises: { ...base.promises, readdir: async (p, o) => (broken.test(p) ? null : base.promises.readdir(p, o)) } };
+  const r = await scanDisk(ctxFor({ fs: fs_ }), { scanners: real('caches') });
+  assert.equal(r.partial, true);
+  const note = r.notes.find((x) => /cache locations? could not be checked/.test(x));
+  assert.ok(note, r.notes.join('|'));
+  assert.match(note, /temporary files/i); // failed while measuring
+  assert.match(note, /Chrome/); // failed while matching
+});
+
+// ---------------------------------------------------------------- m1, m2
+
+// memFs plus a realpath that follows the given aliases; `bad` maps a path to an error code.
+function aliasFs(aliases, bad = {}) {
+  const base = memFs({}, { platform: 'win32' });
+  const realpath = async (p) => {
+    if (bad[p]) throw Object.assign(new Error(bad[p]), { code: bad[p] });
+    return aliases[p] || p;
+  };
+  return { promises: { ...base.promises, realpath } };
+}
+
+test('m1: the final checks compare real paths, so a short name or a link cannot hide an overlap', async () => {
+  const left = () => only({ leftovers: { findings: [f('leftover', ['C:\\Data\\Long Folder Name'], { id: 'left' })] }, duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\LONGFO~1\\a')] } });
+  const kept = await scanDisk(ctxFor({ fs: aliasFs({ 'C:\\LONGFO~1\\a': 'C:\\Data\\Long Folder Name\\a' }) }), { scanners: left() });
+  assert.deepEqual(ids(kept), ['left']);
+  // a copy reached through a link into the folder another finding lists is trimmed
+  const linked = only({
+    leftovers: { findings: [f('leftover', ['C:\\Data\\f'], { id: 'left' })] },
+    duplicates: { findings: [dup(['C:\\link\\a', 'C:\\x\\a'], 'C:\\k\\a')] },
+  });
+  const r = await scanDisk(ctxFor({ fs: aliasFs({ 'C:\\link\\a': 'C:\\Data\\f\\a' }) }), { scanners: linked });
+  assert.deepEqual(r.findings.find((x) => x.id === 'dup').paths, ['C:\\x\\a']);
+});
+
+test('m1: a path that cannot be resolved counts as a possible overlap: the duplicate is dropped', async () => {
+  for (const [name, bad] of [['kept copy', 'C:\\k\\a'], ['a copy', 'C:\\x\\a'], ['another finding', 'C:\\Data\\f']]) {
+    const scanners = only({ leftovers: { findings: [f('leftover', ['C:\\Data\\f'], { id: 'left' })] }, duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\k\\a')] } });
+    const r = await scanDisk(ctxFor({ fs: aliasFs({}, { [bad]: 'EPERM' }) }), { scanners });
+    assert.deepEqual(ids(r), ['left'], name);
+    assert.ok(r.notes.some((x) => /duplicate/i.test(x)), name);
+  }
+  // something that is gone holds nothing; a kept copy that is gone is missing
+  for (const [bad, want] of [['C:\\Data\\f', ['dup', 'left']], ['C:\\k\\a', ['left']]]) {
+    const scanners = only({ leftovers: { findings: [f('leftover', ['C:\\Data\\f'], { id: 'left' })] }, duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\k\\a')] } });
+    assert.deepEqual(ids(await scanDisk(ctxFor({ fs: aliasFs({}, { [bad]: 'ENOENT' }) }), { scanners })), want);
+  }
+});
+
+test('m1: a system file that cannot be resolved does not cost the duplicates: it is never acted on', async () => {
+  const scanners = only({
+    system: { findings: [f('system', ['C:\\pagefile.sys'], { id: 'page', tier: 'handsoff', actions: [] })] },
+    duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\k\\a')] },
+  });
+  const r = await scanDisk(ctxFor({ fs: aliasFs({}, { 'C:\\pagefile.sys': 'EPERM' }) }), { scanners });
+  assert.deepEqual(ids(r), ['dup', 'page']);
+});
+
+test('m2: the overlap note says what was left out, and why', async () => {
+  const scanners = only({
+    caches: { findings: [f('cache', ['C:\\x\\app\\Cache'], { title: 'App cache' })] },
+    programs: { findings: [f('program', ['C:\\x\\app'], { title: 'Unused program: Big\u202e App', sizeBytes: 900 * MB })] },
+  });
+  const r = await scanDisk(ctxFor(), { scanners });
+  const note = r.notes.find((x) => /left out/.test(x));
+  assert.match(note, /"Unused program: Big App" \(900\.0 MB\).*"App cache"/);
+});
+
+// ---------------------------------------------------------------- m3, m4, m5 (the smoke script)
+
+const smoke = require('./smoke');
+
+test('m3: the smoke run fails on a note that says a check failed outright', () => {
+  const doc = (notes) => ({ findings: [], needsAdmin: [], partial: true, notes });
+  const opts = { platform: 'win32', home: HOME, env: {} };
+  for (const note of ['The check for caches failed: boom', 'Build output scan failed: boom', 'Leftover scan of ProgramData failed: boom', 'System files scan failed: boom']) {
+    assert.equal(smoke.problemsIn(doc([note]), opts).length, 1, note);
+  }
+  assert.deepEqual(smoke.problemsIn(doc(['3 folders in scope could not be read, so what is inside was not checked.', 'Docker was not checked: it did not answer in time.']), opts), []);
+});
+
+test('m4: the smoke run prints fixed text for errors it did not raise itself', () => {
+  const parse = (() => { try { return JSON.parse(`${HOME} is not json`); } catch (e) { return e; } })();
+  assert.equal(smoke.describe(parse), 'unexpected error');
+  assert.equal(smoke.describe(Object.assign(new Error(`EPERM: ${HOME}`), { code: 'EPERM' })), 'unexpected error (EPERM)');
+  assert.equal(smoke.describe(Object.assign(new Error('x'), { code: HOME })), 'unexpected error');
+  assert.equal(smoke.describe(smoke.failure('2 invalid findings')), '2 invalid findings');
+});
+
+test('m5: without --run the smoke script scans nothing and exits 0 with one line', (t) => {
+  assert.equal(smoke.OPT_IN, '--run'); // checked first: without the opt-in a spawn would scan this machine
+  const env = { ...process.env, HOME: tmpHome(t), USERPROFILE: tmpHome(t) };
+  delete env.NODE_TEST_CONTEXT;
+  const r = spawnSync(process.execPath, [path.join(__dirname, 'smoke.js')], { env, encoding: 'utf8', timeout: 30000 });
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trim().split('\n').length, 1);
+  assert.match(r.stdout, /--run/);
+});

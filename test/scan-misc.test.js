@@ -367,6 +367,7 @@ test('build output: a project in a personal folder is offered, with the note tha
   const [f] = await scanBuildOutput(ctx);
   assert.ok(f);
   assert.ok(f.reasons.some((r) => /personal folder/i.test(r) && /name its id/i.test(r)));
+  assert.equal(f.needsOwnId, true);
   const o = { platform: 'win32', home: HOMES.win32, env: {}, scope: [HOMES.win32], finding: f, action: 'quarantine' };
   assert.equal(isProtected(f.paths[0], { ...o, individuallyPicked: true }).protected, false);
   assert.equal(isProtected(f.paths[0], { ...o, individuallyPicked: false }).protected, true);
@@ -531,6 +532,7 @@ test('duplicates: a copy in a personal folder is offered with the note that its 
   const [f] = await scanDuplicates(ctx, { minBytes: 1000 });
   assert.deepEqual(f.paths, [doc]);
   assert.ok(f.reasons.some((r) => /personal folder/i.test(r) && /name its id/i.test(r)));
+  assert.equal(f.needsOwnId, true);
   // a scope holding only one of the two copies finds no pair
   const narrow = tmpWorld(t);
   narrow.ctx.scope = [path.join(narrow.home, 'dev')];
@@ -615,6 +617,7 @@ test('large files: a big old file in a personal folder is offered, with the note
   const [f] = await scanLargeFiles(ctx, { minBytes: 1000 });
   assert.deepEqual(f.paths, [f1]);
   assert.ok(f.reasons.some((r) => /personal folder/i.test(r) && /name its id/i.test(r)));
+  assert.equal(f.needsOwnId, true);
 });
 
 // ---------------------------------------------------------------- the shared walk

@@ -255,6 +255,7 @@ test('win32: Program Files leftovers need admin unless elevated; a medium one is
   assert.equal(f.tier, 'check');
   assert.equal(f.needsAdmin, true);
   assert.ok(f.reasons.some((r) => /admin rights/i.test(r) && /not a tier pick/i.test(r)));
+  assert.equal(f.needsOwnId, true);
   // act takes it when named individually, not by a tier pick
   const o = { platform: 'win32', home: HOMES.win32, env: WIN_ENV(), scope: ['C:\\'], finding: f, action: 'quarantine' };
   assert.equal(isProtected(f.paths[0], { ...o, individuallyPicked: true }).protected, false);

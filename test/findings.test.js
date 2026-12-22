@@ -155,3 +155,31 @@ test('rollUp never rolls up handsoff or suspicious-hint findings and honours min
   assert.equal(rollUp([a, b], 100).length, 2);
   assert.equal(rollUp([a, b], 1000).length, 1);
 });
+
+const small = (id, over) => disk({ id, sizeBytes: 0, paths: [], ...over });
+const kinds = (list) => rollUp(list).map((f) => f.kind);
+const CLEAN = { type: 'native-clean', reversible: false, command: ['docker', 'image', 'prune', '-a', '-f'] };
+
+test('V1: outside safe, a finding with an action that cannot be undone is never rolled up', () => {
+  const dock = (id) => small(id, { kind: 'docker', category: 'docker', tier: 'check', actions: [CLEAN] });
+  assert.deepEqual(kinds([dock('a'), dock('b')]), ['docker', 'docker']);
+  const perm = (id) => small(id, { tier: 'yours', actions: [{ type: 'delete-permanent', reversible: false }] });
+  assert.deepEqual(kinds([perm('a'), perm('b')]), ['cache', 'cache']);
+  // safe caches that rebuild themselves still roll up
+  const safe = (id) => small(id, { actions: [{ type: 'delete-permanent', reversible: false }] });
+  assert.deepEqual(kinds([safe('a'), safe('b')]), ['rollup']);
+});
+
+test('V1: an uninstall or an empty-bin is never rolled up, in any tier', () => {
+  for (const type of ['uninstall', 'empty-bin']) {
+    for (const tier of ['safe', 'check', 'yours']) {
+      const one = (id) => small(id, { tier, actions: [{ type, reversible: type === 'uninstall' }] });
+      assert.deepEqual(kinds([one('a'), one('b')]), ['cache', 'cache'], `${type} ${tier}`);
+    }
+  }
+});
+
+test('V2: a finding that must be picked by its own id is never rolled up', () => {
+  const own = (id) => small(id, { tier: 'check', needsOwnId: true });
+  assert.deepEqual(kinds([own('a'), own('b'), small('c', { tier: 'check' }), small('d', { tier: 'check' })]), ['cache', 'cache', 'rollup']);
+});
