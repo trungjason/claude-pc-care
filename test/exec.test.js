@@ -35,3 +35,21 @@ test('run: env is added on top of the own environment, and the output cap can be
   const big = await exec.run(process.execPath, ['-e', "process.stdout.write('a'.repeat(3 << 20))"], { maxOutput: 4 << 20 });
   assert.deepEqual([big.stdout.length, big.truncated], [3 << 20, undefined]);
 });
+
+test('run: a given variable replaces the inherited one whatever its case', { skip: process.platform !== 'win32' }, async (t) => {
+  process.env.PCC_CASE = 'inherited';
+  t.after(() => delete process.env.PCC_CASE);
+  const r = await exec.run(process.execPath, ['-e', 'process.stdout.write(process.env.PCC_CASE)'], { env: { pcc_case: 'given' } });
+  assert.equal(r.stdout, 'given');
+});
+
+test('ps: Windows PowerShell gets its own module path, not the one inherited from another shell', { skip: process.platform !== 'win32' }, async (t) => {
+  const before = process.env.PSModulePath;
+  t.after(() => {
+    process.env.PSModulePath = before;
+  });
+  process.env.PSModulePath = 'C:\\pcc-nowhere';
+  const r = await exec.ps('$env:PSModulePath');
+  assert.doesNotMatch(r.stdout, /pcc-nowhere/);
+  assert.match(r.stdout, /WindowsPowerShell\\v1\.0\\Modules/i);
+});

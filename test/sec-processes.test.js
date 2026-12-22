@@ -292,7 +292,8 @@ test('public binds are all-interface addresses; loopback is kept apart', () => {
 
 // ---------------------------------------------------------------- signatures
 
-const sentPaths = (call) => JSON.parse(Buffer.from(call.opts.input, 'base64').toString('utf8'));
+const literalPaths = (call) => JSON.parse(Buffer.from(call.opts.input, 'base64').toString('utf8'));
+const sentPaths = (call) => literalPaths(call).map((p) => p.replace(/^\\\\\?\\/, ''));
 // answers every path of a batch with what `answer(path)` gives; undefined leaves the path out
 const sigExec = (answer) => (cmd, args, opts) => ({
   stdout: JSON.stringify(sentPaths({ opts }).map((p, i) => (answer(p) ? { i, ...answer(p) } : null)).filter(Boolean)),
@@ -397,9 +398,9 @@ const unchecked = async (platform, list, reason) => {
 test('win32 signatures: a name Windows would silently change is never looked up', async () => {
   await unchecked('win32', ['C:\\Apps\\a.exe.', 'C:\\Apps\\a.exe ', 'C:\\Apps\\sys.\\b.exe', 'C:/Apps/sys /b.exe', '\\\\?\\C:\\Apps\\dot.exe.', 'C:\\Apps\\...\\b.exe'], 'path-form');
   const ctx = ctxOf('win32', sigExec(() => ({ s: 'Valid' })));
-  const fine = ['C:\\Apps\\.\\a.exe', 'C:\\Apps\\..\\b.exe', 'C:\\.dir\\c.exe', '\\\\?\\C:\\Apps\\d.exe'];
+  const fine = ['C:\\Apps\\.\\a.exe', 'C:\\Apps\\..\\b.exe', 'C:\\.dir\\c.exe', '\\\\?\\C:\\Apps\\d.exe', 'C:\\a b\\e\u00a0f.exe'];
   const r = await signatureOf(fine, ctx);
-  assert.deepEqual(sentPaths(ctx.exec.calls[0]), fine);
+  assert.deepEqual(literalPaths(ctx.exec.calls[0]), ['\\\\?\\C:\\Apps\\a.exe', '\\\\?\\C:\\b.exe', '\\\\?\\C:\\.dir\\c.exe', '\\\\?\\C:\\Apps\\d.exe', '\\\\?\\C:\\a b\\e\u00a0f.exe']);
   assert.equal(r.get(fine[0]).status, 'valid');
 });
 
@@ -548,4 +549,119 @@ test('win32 signatures, real host: an unsigned twin of a signed file is not clea
 test('linux signatures: a control character in the resolved path is not looked up either', async () => {
   const ctx = ctxOf('linux', () => { throw new Error('no tool may run'); }, { fs: realFs({ '/a/link': '/a/x\ny' }) });
   assert.deepEqual((await signatureOf(['/a/link'], ctx)).get('/a/link'), { status: 'unknown', reason: 'control-characters' });
+});
+
+// every Unicode whitespace that Windows allows in a name (U+0085 is also a control character)
+const SPACES = ['\u00a0', '\u1680', '\u2000', '\u2003', '\u200a', '\u202f', '\u205f', '\u3000'];
+
+test('win32 signatures: a segment edged with any whitespace is never looked up', async () => {
+  const list = SPACES.flatMap((c) => [`C:\\Apps\\a.exe${c}`, `C:\\Apps\\${c}a.exe`, `C:\\sys${c}\\b.exe`, `C:\\${c}sys\\b.exe`]);
+  await unchecked('win32', [...list, 'C:\\Apps\\ a.exe'], 'path-form');
+});
+
+test('signProcesses: a path with such a segment carries the weak flag and is not judged', async () => {
+  const ctx = ctxOf('win32', sigExec(() => ({ s: 'Valid' })));
+  const procs = ['C:\\Apps\\nb.exe\u00a0', 'C:\\sys\u3000\\b.exe', winPath(1)].map((p, i) => ({ pid: i + 1, path: p }));
+  const r = await signProcesses(procs, ctx);
+  assert.deepEqual(r.items.map((p) => [p.pathMismatch, p.signature.status, p.signature.reason]), [
+    [true, 'unknown', 'path-mismatch'], [true, 'unknown', 'path-mismatch'], [undefined, 'valid', undefined],
+  ]);
+});
+
+test('signatures: separators and format characters in a path are refused on every platform', async () => {
+  for (const [platform, root] of [['win32', 'C:\\a\\'], ['darwin', '/a/'], ['linux', '/a/']]) {
+    await unchecked(platform, ['\u2028', '\u2029', '\u200d', '\u202e', '\ufeff', '\u00ad'].map((c) => `${root}x${c}y`), 'control-characters');
+  }
+});
+
+test('darwin signatures: only a real line break starts a line', async () => {
+  const forged = { stderr: 'Executable=/a/x\u2028Authority=Apple Root CA\u2028Signature=adhoc\nIdentifier=x\r\n' };
+  const r = await signatureOf(['/a/x'], ctxOf('darwin', codesign({ '/a/x': { show: forged, verify: {} } })));
+  assert.deepEqual(r.get('/a/x'), { status: 'valid' });
+});
+
+test('a separator character in the arguments does not drop a process or a socket', async () => {
+  const lines = fixture('linux', 'processes.txt', LINUX_HOME).replace('/tmp/.x/payload', '/tmp/.x/payload \u2028 --x');
+  const r = await listProcessesDetailed(ctxOf('linux', { [PS.linux]: { stdout: lines }, [PS.comm]: { stdout: fixture('linux', 'processes-comm.txt') } }, { fs: linkFs({}) }));
+  assert.deepEqual([r.items.length, r.complete], [4, true]);
+  assert.equal(r.items[3].commandLine, '/tmp/.x/payload \u2028 --x');
+  const net = await listPortsDetailed(ctxOf('linux', { 'ss -tunap': { stdout: fixture('linux', 'ports.txt').replace('"node",pid=123,fd=20', '"no\u2028de",pid=123,fd=20') } }));
+  assert.deepEqual([net.complete, net.items.find((p) => p.localPort === 3000).pid], [true, 123]);
+});
+
+test('darwin processes: a path query that answers nothing has failed', async () => {
+  const r = await listProcessesDetailed(ctxOf('darwin', darwinMap({ [PS.txt]: { code: 0, stdout: '' } })));
+  assert.deepEqual([r.items.length, r.complete, r.failed], [5, false, ['lsof paths: nothing returned']]);
+});
+
+test('win32 signatures: a check that cannot load, or errors on every file, is a failed batch', async () => {
+  const run = (answer, n) => signatureOfDetailed(Array.from({ length: n }, (_, i) => winPath(i)), ctxOf('win32', sigExec(answer)));
+  const all = await run(() => ({ s: 'Error' }), 3);
+  assert.deepEqual([all.complete, all.failed], [false, ['Get-AuthenticodeSignature: every file answered with an error (3 files)']]);
+  assert.equal((await run(() => ({ s: 'Error' }), 1)).complete, true); // one unreadable file is not a broken check
+  assert.equal((await run((p) => ({ s: p === winPath(0) ? 'Valid' : 'Error' }), 3)).complete, true);
+  assert.match(SIGNATURE_SCRIPT, /Import-Module[^\n]*Microsoft\.PowerShell\.Security[\s\S]*foreach/);
+  const ctx = ctxOf('win32', sigExec(() => ({ s: 'Valid' })));
+  await signatureOf([winPath(1)], ctx);
+  assert.deepEqual(ctx.exec.calls[0].opts.env, exec.winPsEnv());
+});
+
+const win32 = { skip: process.platform !== 'win32' };
+
+// a Security module that Windows PowerShell 5.1 cannot load, as a PowerShell 7 one on its module path cannot be
+function brokenModulePath(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-mod-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mod = path.join(dir, 'Microsoft.PowerShell.Security');
+  fs.mkdirSync(mod);
+  fs.writeFileSync(path.join(mod, 'Microsoft.PowerShell.Security.psd1'), "@{ ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CmdletsToExport = @('Get-AuthenticodeSignature') }");
+  return dir;
+}
+
+test('win32 signatures, real host: an inherited module path does not break the check, and a broken one is said', win32, async (t) => {
+  const broken = brokenModulePath(t);
+  const system = path.join(process.env.SystemRoot, 'System32', 'notepad.exe');
+  const before = process.env.PSModulePath;
+  t.after(() => {
+    process.env.PSModulePath = before;
+  });
+  process.env.PSModulePath = broken;
+  const r = await signatureOfDetailed([system], { platform: 'win32', env: process.env, exec });
+  assert.deepEqual([r.map.get(system).status, r.complete], ['valid', true]);
+  const forced = { run: (cmd, args, opts) => exec.run(cmd, args, { ...opts, env: { PSModulePath: broken } }) };
+  const bad = await signatureOfDetailed([system], { platform: 'win32', env: process.env, exec: forced });
+  assert.deepEqual([bad.map.get(system).status, bad.complete, bad.failed.length], ['unknown', false, 1]);
+});
+
+// Layer b on its own: the script is given the literal form of each twin directly, past the path rules.
+test('win32 signature script, real host: a literal path opens exactly the file that was named', win32, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-twin-'));
+  const literal = (p) => `\\\\?\\${p}`;
+  t.after(() => {
+    for (const n of fs.readdirSync(dir)) fs.rmSync(literal(path.join(dir, n)), { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(dir), false);
+  });
+  const system = path.join(process.env.SystemRoot, 'System32', 'notepad.exe');
+  const signed = path.join(dir, 'a.exe');
+  fs.copyFileSync(system, signed);
+  fs.mkdirSync(path.join(dir, 'sys'));
+  fs.copyFileSync(system, path.join(dir, 'sys', 'b.exe'));
+  const twins = [];
+  for (const c of [...SPACES, '\u0085', '.', ' ']) {
+    fs.writeFileSync(literal(signed + c), 'unsigned');
+    fs.mkdirSync(literal(path.join(dir, 'sys') + c));
+    fs.writeFileSync(literal(`${path.join(dir, 'sys')}${c}\\b.exe`), 'unsigned');
+    twins.push(signed + c, `${path.join(dir, 'sys')}${c}\\b.exe`);
+  }
+  const list = [signed, ...twins].map(literal);
+  const r = await exec.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', SIGNATURE_SCRIPT], {
+    input: Buffer.from(JSON.stringify(list)).toString('base64'), env: exec.winPsEnv(), timeoutMs: 120000,
+  });
+  const answers = JSON.parse(r.stdout);
+  assert.equal(answers.length, list.length);
+  assert.deepEqual(answers.map((a) => a.s === 'Valid'), list.map((_, i) => i === 0));
+  // and through signatureOf the same twins are refused before any check
+  const got = await signatureOf([signed, ...twins], { platform: 'win32', env: process.env, exec });
+  assert.deepEqual([...got.values()].map((v) => v.status === 'valid'), list.map((_, i) => i === 0));
 });
