@@ -101,9 +101,11 @@ test('a selector that yields nothing is an error that names what was left out', 
   assert.throws(() => approve(['tier:check']), /Nothing to approve; left out: dock \(irreversible/);
 });
 
-test('severity selectors take reversible security actions only', (t) => {
+// ruling K4: one security finding, one decision
+test('a severity selector never takes a security action; the id does', (t) => {
   const { approve } = setup(t);
-  assert.deepEqual(ids(approve(['severity:suspicious'])), ['sec1']);
+  assert.throws(() => approve(['severity:suspicious']), /sec1 \(security actions are approved one at a time, name its id\)/);
+  assert.deepEqual(ids(approve(['sec1'])), ['sec1']);
   assert.deepEqual(ids(approve(['sec2'])), ['sec2']);
 });
 
@@ -159,7 +161,7 @@ test('<id>@<type> errors: unknown type, unknown id, conflicting picks, roll-ups'
 test('severity selectors skip hints and hands-off findings', (t) => {
   const sec = (id, extra) => ({ id, skill: 'security-scan', kind: 'autostart', category: 'a', title: id, paths: ['/x/' + id], sizeBytes: 0, severity: 'look', reasons: [], actions: [Q], ...extra });
   const { approve } = setup(t, [sec('ok1'), sec('hint1', { kind: 'suspicious-hint' }), sec('hand1', { tier: 'handsoff' })]);
-  assert.deepEqual(ids(approve(['severity:look'])), ['ok1']);
+  assert.throws(() => approve(['severity:look']), (e) => /left out: ok1 /.test(e.message) && !/hint1|hand1/.test(e.message));
 });
 
 test('summarizePlan groups reversible and irreversible items and totals them', () => {
