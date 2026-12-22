@@ -1252,27 +1252,61 @@ const R2_HOME = HOMES.win32;
 const R2_OLD = { size: 5000, mtimeMs: ago(900) };
 const R2_ENTRY = { ...CACHE_ENTRY, platforms: ['win32'] };
 
-test('R2-a: when the cache folders cannot be measured completely, large files are held back and the result says so', async () => {
-  const files = { [`${R2_HOME}\\pkgcache\\locked\\a.bin`]: { size: 1, mtimeMs: ago(900) }, 'D:\\v\\old.bin': R2_OLD };
+// an unreadable part of an offered folder does not hold candidates back (R2-a2): the user cannot read it, so it is not
+// a copy they rely on; the finding and the result say what could not be ruled out
+const UNREAD = /could not be read.*copy there cannot be ruled out/i;
+// a dot folder under home: the shared walk never enters it, so only the size check sees it
+const DOT_ENTRY = { ...R2_ENTRY, paths: ['~/.pkgcache'] };
+const locked = { denied: [`${R2_HOME}\\.pkgcache\\locked`] };
+const cacheWorld = (extra = {}) => ({
+  [`${R2_HOME}\\.pkgcache\\locked\\a.bin`]: { size: 1, mtimeMs: ago(900) },
+  [`${R2_HOME}\\.pkgcache\\open\\twin.bin`]: { size: 7000, mtimeMs: ago(900) },
+  'D:\\v\\old.bin': R2_OLD,
+  'D:\\v\\twin.bin': { size: 7000, mtimeMs: ago(900) },
+  ...extra,
+});
+
+test('R2-a2: an unreadable cache subfolder keeps the candidate, with an extra reason and a note; a size match in the readable part still drops it', async () => {
   const scope = ['D:\\', R2_HOME];
-  const ok = await scanLargeFilesDetailed(mkMem('win32', { files, scope }).ctx, { minBytes: 1000, entries: [R2_ENTRY] });
-  assert.deepEqual(paths(ok.findings), ['D:\\v\\old.bin']);
-  assert.equal(ok.partial, false);
-  assert.deepEqual(ok.notes, []);
-  const { ctx } = mkMem('win32', { files, scope, fsOpts: { denied: [`${R2_HOME}\\pkgcache\\locked`] } });
-  const held = await scanLargeFilesDetailed(ctx, { minBytes: 1000, entries: [R2_ENTRY] });
-  assert.deepEqual(held.findings, []);
-  assert.equal(held.partial, true);
-  assert.ok(held.notes.some((n) => /large/i.test(n) && /could not be/i.test(n)), held.notes.join('|'));
-  // a folder outside the scope, or one that needs admin rights we do not have, is not offered: it holds nothing back
-  const outside = mkMem('win32', { files, scope: ['D:\\'], fsOpts: { denied: [`${R2_HOME}\\pkgcache\\locked`] } });
-  assert.deepEqual(paths(await scanLargeFiles(outside.ctx, { minBytes: 1000, entries: [R2_ENTRY] })), ['D:\\v\\old.bin']);
-  const admin = mkMem('win32', { files, scope, fsOpts: { denied: [`${R2_HOME}\\pkgcache\\locked`] } });
-  assert.deepEqual(paths(await scanLargeFiles(admin.ctx, { minBytes: 1000, entries: [{ ...R2_ENTRY, needsAdmin: true }] })), ['D:\\v\\old.bin']);
-  admin.ctx.isAdmin = true;
-  const elevated = mkMem('win32', { files, scope, fsOpts: { denied: [`${R2_HOME}\\pkgcache\\locked`] } });
+  const clean = await scanLargeFilesDetailed(mkMem('win32', { files: cacheWorld(), scope }).ctx, { minBytes: 1000, entries: [DOT_ENTRY] });
+  assert.deepEqual(paths(clean.findings), ['D:\\v\\old.bin']);
+  assert.equal(clean.partial, false);
+  assert.deepEqual(clean.notes, []);
+  assert.ok(!clean.findings[0].reasons.some((r) => UNREAD.test(r)));
+  const { ctx, logs } = mkMem('win32', { files: cacheWorld(), scope, fsOpts: locked });
+  const r = await scanLargeFilesDetailed(ctx, { minBytes: 1000, entries: [DOT_ENTRY] });
+  assert.deepEqual(paths(r.findings), ['D:\\v\\old.bin']); // twin.bin has the size of a file in the readable part
+  assert.equal(r.findings[0].reasons.filter((x) => UNREAD.test(x)).length, 1);
+  assert.deepEqual(validate(r.findings[0]), []);
+  assert.equal(r.partial, true);
+  assert.ok(r.notes.some((n) => UNREAD.test(n)), r.notes.join('|'));
+  assert.ok(logs.some((l) => UNREAD.test(l)));
+  // a folder outside the scope, or one that needs admin rights we do not have, is not offered: nothing to say about it
+  for (const o of [{ scope: ['D:\\'], entry: DOT_ENTRY }, { scope, entry: { ...DOT_ENTRY, needsAdmin: true } }]) {
+    const w = mkMem('win32', { files: { ...cacheWorld(), 'D:\\v\\twin.bin': { size: 6000, mtimeMs: ago(900) } }, scope: o.scope, fsOpts: locked });
+    const quiet = await scanLargeFilesDetailed(w.ctx, { minBytes: 1000, entries: [o.entry] });
+    assert.ok(quiet.findings.length > 0);
+    assert.ok(!quiet.findings.some((x) => x.reasons.some((t) => UNREAD.test(t))));
+    assert.deepEqual(quiet.notes, []);
+  }
+  const elevated = mkMem('win32', { files: cacheWorld(), scope, fsOpts: locked });
   elevated.ctx.isAdmin = true;
-  assert.deepEqual(await scanLargeFiles(elevated.ctx, { minBytes: 1000, entries: [{ ...R2_ENTRY, needsAdmin: true }] }), []);
+  const [e] = await scanLargeFiles(elevated.ctx, { minBytes: 1000, entries: [{ ...DOT_ENTRY, needsAdmin: true }] });
+  assert.ok(e.reasons.some((t) => UNREAD.test(t)));
+});
+
+test('R2-a2: a time budget that ends while the cache folders are measured still holds every candidate back', async () => {
+  for (const fsOpts of [{}, locked]) {
+    let listed = 0;
+    const wrap = (base) => ({ ...base, promises: { ...base.promises, opendir: async (d, ...r) => { if (/pkgcache$/i.test(d)) listed++; return base.promises.opendir(d, ...r); } } });
+    const { ctx } = mkMem('win32', { files: cacheWorld(), scope: ['D:\\', R2_HOME], fsOpts, wrap });
+    Object.assign(ctx, { budgetMs: 1, scanStartedAt: 0, clock: () => (listed > 0 ? 1e9 : 0) }); // only the size walk lists it
+    const r = await scanLargeFilesDetailed(ctx, { minBytes: 1000, entries: [DOT_ENTRY] });
+    assert.equal((await getTree(ctx, 1000)).partial, false, 'the walk itself finished');
+    assert.deepEqual(r.findings, []);
+    assert.equal(r.partial, true);
+    assert.ok(r.notes.some((n) => /held back.*time budget/i.test(n)), r.notes.join('|'));
+  }
 });
 
 test('R2-a: a file inside a covered folder that needs admin rights is still not a large file; no candidates, no size walk', async () => {
@@ -1285,18 +1319,18 @@ test('R2-a: a file inside a covered folder that needs admin rights is still not 
   assert.equal(opened.filter((p) => /pkgcache/i.test(p)).length, 1, 'read once by the walk, not again to be measured');
 });
 
-test('R2-a: collectSizes gives the sizes of the files under a list of paths, and says when it could not see everything', async () => {
+test('R2-a: collectSizes gives the sizes of the files under a list of paths, and says when time ran out and what was unreadable', async () => {
   const files = { 'D:\\a\\x': 11, 'D:\\a\\sub\\y': 22, 'D:\\f': 33, 'D:\\b\\locked\\z': 44 };
   const run = async (list, fsOpts, over) => {
     const { ctx } = mkMem('win32', { files, fsOpts });
     if (over) Object.assign(ctx, { budgetMs: 1, scanStartedAt: 0, clock: () => 1e9 });
-    const r = await collectSizes(ctx, list);
-    return [[...r.sizes].sort(), r.complete];
+    const { sizes, ...rest } = await collectSizes(ctx, list);
+    return { sizes: [...sizes].sort(), ...rest };
   };
-  assert.deepEqual(await run(['D:\\a', 'D:\\f', 'D:\\gone']), [[11, 22, 33], true]);
-  assert.equal((await run(['D:\\b'], { denied: ['D:\\b\\locked'] }))[1], false);
-  assert.equal((await run(['D:\\a'], {}, true))[1], false);
-  assert.equal((await run(['D:\\f'], { lstatDenied: ['D:\\f'] }))[1], false);
+  assert.deepEqual(await run(['D:\\a', 'D:\\f', 'D:\\gone']), { sizes: [11, 22, 33], complete: true, timedOut: false, unreadable: 0 });
+  assert.deepEqual(await run(['D:\\b'], { denied: ['D:\\b\\locked'] }), { sizes: [], complete: false, timedOut: false, unreadable: 1 });
+  assert.deepEqual(await run(['D:\\a'], {}, true), { sizes: [], complete: false, timedOut: true, unreadable: 0 });
+  assert.deepEqual(await run(['D:\\f'], { lstatDenied: ['D:\\f'] }), { sizes: [], complete: false, timedOut: false, unreadable: 1 });
 });
 
 for (const platform of ['win32', 'darwin', 'linux']) {
