@@ -861,3 +861,10 @@ test('B4: every command of a unit counts, and a link to a share is never resolve
   assert.ok(r.failed.some((f) => /linked folder/.test(f)), r.failed.join('|'));
   assert.deepEqual(asked.filter((p) => /Downloads$/.test(p)), []);
 });
+
+test('antivirus: a detection that is still active says so', async () => {
+  assert.match(AV_SCRIPT, /IsActive/);
+  const two = { ...DEFENDER, detections: [{ ...fresh.detections[0], active: true }, { ...fresh.detections[0], id: 'd3', active: false }] };
+  const s = await avStatus(avCtx([two]));
+  assert.deepEqual(s.detections.map((d) => [d.id, d.active]).sort(), [['d2', true], ['d3', undefined]]);
+});

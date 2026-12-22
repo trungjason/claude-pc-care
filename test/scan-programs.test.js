@@ -1296,3 +1296,10 @@ test('serviceExe (F7): the NT \\??\\ prefix is stripped, and a driver behind it 
   assert.equal(serviceExe('"\\??\\C:\\Tools\\svc.exe" -x'), 'C:\\Tools\\svc.exe');
   assert.equal(serviceExe('\\??\\C:\\Tools\\svc.exe -x'), 'C:\\Tools\\svc.exe');
 });
+
+test('win32: a program registered for the whole machine says so; one a user registered does not', async () => {
+  assert.match(REGISTRY_SCRIPT, /HKEY_LOCAL_MACHINE/);
+  const registry = [row({ name: 'Wide', machine: true }), row({ key: 'b', name: 'Mine', machine: false })];
+  const { ctx } = mk('win32', { exec: winExec({ registry }) });
+  assert.deepEqual((await listPrograms(ctx)).map((p) => [p.name, p.machine]), [['Wide', true], ['Mine', undefined]]);
+});

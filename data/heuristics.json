@@ -5,13 +5,15 @@
       "weight": "strong",
       "reason": "Your antivirus recorded a detection for this file",
       "innocent": "a false positive; the antivirus lists what it did with it and lets you report a mistake",
+      "reasonNoFile": "Your antivirus says a threat it recorded is still active",
       "behaviour": true
     },
     {
       "id": "invalid-signature",
       "weight": "strong",
       "reason": "Its signature does not match the file or is explicitly distrusted",
-      "innocent": "a damaged or hand-patched copy of a real program; installing it again from its maker fixes that"
+      "innocent": "a damaged or hand-patched copy of a real program; installing it again from its maker fixes that",
+      "reasonStartup": "Its signature does not match the file or is explicitly distrusted, and it starts by itself"
     },
     {
       "id": "lookalike-name",
@@ -23,7 +25,8 @@
       "id": "autostart-unsigned",
       "weight": "strong",
       "reason": "It starts by itself and has no signature (both come from the same missing signature)",
-      "innocent": "a small or open-source tool you installed that runs in the background"
+      "innocent": "a small or open-source tool you installed that runs in the background",
+      "reasonUntrusted": "It starts by itself and its certificate isn't trusted (both come from the same certificate)"
     },
     {
       "id": "hosts-redirect",
@@ -85,7 +88,27 @@
       "id": "path-mismatch",
       "weight": "weak",
       "reason": "The file name does not match the running program, so the file could not be checked",
-      "innocent": "an unusual but valid way of starting a program"
+      "innocent": "an unusual but valid way of starting a program",
+      "behaviour": true
+    },
+    {
+      "id": "encoded-or-download-command",
+      "weight": "weak",
+      "reason": "Its command is encoded, or downloads something and runs it",
+      "innocent": "an admin, deployment or management tool (a software installer, device management, a package manager) running its own script",
+      "strongAtStartup": true
+    },
+    {
+      "id": "script-autostart-from-temp",
+      "weight": "strong",
+      "reason": "A script in a temporary folder starts by itself",
+      "innocent": "an installer or updater that has not finished its work yet"
+    },
+    {
+      "id": "unpackaged-in-temp",
+      "weight": "weak",
+      "reason": "It belongs to no installed package and runs from a temporary folder",
+      "innocent": "something you built or unpacked there yourself"
     },
     {
       "id": "changed-after-start",
@@ -153,8 +176,21 @@
     "lsm",
     "rundll",
     "system",
-    "launch"
+    "launch",
+    "sass",
+    "explorer++"
   ],
+  "systemOnly": ["sihost", "taskhost", "lsm"],
+  "tempDirs": {
+    "win32": ["%TEMP%", "%LOCALAPPDATA%/Temp", "%SystemRoot%/Temp"],
+    "darwin": ["/tmp", "/private/tmp", "/var/tmp"],
+    "linux": ["/tmp", "/var/tmp", "/dev/shm"]
+  },
+  "neverInstallDirs": {
+    "win32": ["~", "~/AppData", "~/AppData/Local", "~/AppData/LocalLow", "~/AppData/Roaming", "%APPDATA%", "%LOCALAPPDATA%", "%ProgramData%", "%PUBLIC%", "%ProgramFiles%", "%ProgramFiles(x86)%", "%ProgramW6432%", "%SystemRoot%"],
+    "darwin": ["~", "/Applications", "/Library", "/usr", "/usr/local", "/opt"],
+    "linux": ["~", "/usr", "/usr/local", "/opt"]
+  },
   "dropDirs": {
     "win32": [
       "~/AppData",
@@ -241,48 +277,23 @@
     "ephemeralFrom": { "win32": 49152, "darwin": 49152, "linux": 32768 },
     "discoveryPorts": [1900, 3702, 5353, 5355]
   },
+  "scriptHosts": ["wscript", "cscript", "mshta", "powershell", "pwsh"],
+  "hostSignedKinds": ["vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "ps1"],
   "packageSignedDirs": {
     "win32": ["%ProgramFiles%/WindowsApps"]
   },
   "parents": {
     "names": [
-      "winword",
-      "excel",
-      "powerpnt",
-      "outlook",
-      "onenote",
-      "msaccess",
-      "mspub",
-      "chrome",
-      "msedge",
-      "firefox",
-      "brave",
-      "opera",
-      "safari",
-      "iexplore",
-      "acrord32",
-      "acrobat",
-      "foxitpdfreader",
-      "foxitreader",
-      "sumatrapdf"
+      "winword", "excel", "powerpnt", "outlook", "onenote", "msaccess", "mspub",
+      "microsoft word", "microsoft excel", "microsoft powerpoint", "microsoft outlook",
+      "soffice", "soffice.bin", "libreoffice",
+      "acrord32", "acrobat", "foxitpdfreader", "foxitreader", "sumatrapdf"
+    ],
+    "browsers": [
+      "chrome", "google chrome", "chromium", "chromium-browser", "chromium-browse", "msedge", "microsoft edge", "firefox", "brave", "brave browser", "opera", "safari", "iexplore"
     ],
     "children": [
-      "powershell",
-      "pwsh",
-      "cmd",
-      "wscript",
-      "cscript",
-      "mshta",
-      "bash",
-      "sh"
-    ],
-    "expected": [
-      "chrome-extension://",
-      "moz-extension://",
-      "chrome.nativeMessaging",
-      "xdg-open",
-      "xdg-settings",
-      "xdg-mime"
+      "powershell", "pwsh", "cmd", "wscript", "cscript", "mshta", "bash", "sh", "zsh", "dash", "osascript"
     ]
   },
   "broadPermissions": [

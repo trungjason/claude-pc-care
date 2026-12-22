@@ -589,11 +589,21 @@ test('run: input goes to stdin; a missing program is a result with an error code
   assert.equal(m.error, 'ENOENT');
 });
 
+// Every bound here is far above what an idle machine needs: a loaded CI machine must not turn this red.
 test('run: a child that outlives its timeout is killed', async () => {
-  const t0 = Date.now();
-  const r = await exec.run(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { timeoutMs: 300 });
+  const r = await exec.run(process.execPath, ['-e', 'process.stdout.write(String(process.pid)); setTimeout(() => {}, 600000)'], { timeoutMs: 5000 });
   assert.equal(r.timedOut, true);
-  assert.ok(Date.now() - t0 < 10000);
+  const pid = Number(r.stdout);
+  assert.ok(pid > 0, r.stdout);
+  const alive = () => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  for (const end = Date.now() + 60000; alive() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(alive(), false);
 });
 
 test('ps runs a script from stdin', { skip: process.platform !== 'win32' }, async () => {
