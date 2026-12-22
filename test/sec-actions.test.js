@@ -91,7 +91,10 @@ function processes(platform, procs, { onSignal = (m, pid) => { m.procs = m.procs
     if (opts.input === PROCESS_SCRIPT) {
       m.lists++;
       m.events.push('list');
-      return { stdout: JSON.stringify(m.procs.map((p) => ({ ProcessId: p.pid, ParentProcessId: p.ppid || 0, Name: p.name || path.win32.basename(p.path || 'x.exe'), ExecutablePath: p.path, CommandLine: p.line || `"${p.path}"`, CreationDate: p.at || STARTED }))) };
+      // m.hidden: ids the list leaves out, with a row that cannot be read in their place
+      const hidden = m.hidden || [];
+      const rows = m.procs.filter((p) => !hidden.includes(p.pid)).map((p) => ({ ProcessId: p.pid, ParentProcessId: p.ppid || 0, Name: p.name || path.win32.basename(p.path || 'x.exe'), ExecutablePath: p.path, CommandLine: p.line || `"${p.path}"`, CreationDate: p.at || STARTED }));
+      return { stdout: JSON.stringify([...rows, ...hidden.map(() => ({ junk: true }))]) };
     }
     if (cmd === `${SYS}taskkill.exe`) {
       assert.ok(!args.includes('/T'), 'children are not stopped');
@@ -101,7 +104,9 @@ function processes(platform, procs, { onSignal = (m, pid) => { m.procs = m.procs
     if (cmd === 'powershell.exe' && args.length === 4) return { stdout: JSON.stringify([signer ? { i: 0, s: 'Valid', cert: true, subject: `CN=${signer}`, issuer: 'CN=x' } : { i: 0, s: 'NotSigned', cert: false }]) };
     throw new Error(`unexpected: ${cmd} ${args.join(' ').slice(0, 80)}`);
   });
-  m.ctx = { exec: m.exec, wait: async (ms) => { m.waits.push(ms); m.events.push('wait'); if (m.onWait) m.onWait(); }, kill: (pid, s) => signal(pid, s === 'SIGKILL'), selfPid: 500 };
+  // signal 0 only asks whether there is such a process
+  const probe = (pid) => { if (!m.procs.some((p) => p.pid === pid)) throw Object.assign(new Error('none'), { code: 'ESRCH' }); };
+  m.ctx = { exec: m.exec, wait: async (ms) => { m.waits.push(ms); m.events.push('wait'); if (m.onWait) m.onWait(); }, kill: (pid, s) => (s === 0 ? probe(pid) : signal(pid, s === 'SIGKILL')), selfPid: 500 };
   return m;
 }
 const SELF = [{ pid: 500, ppid: 400, path: 'C:\\node\\node.exe', at: '2026-06-15T07:03:00.000Z' }, { pid: 400, ppid: 300, path: 'C:\\apps\\agent.exe', at: '2026-06-15T07:02:00.000Z' }, { pid: 300, ppid: 0, path: 'C:\\apps\\term.exe', at: '2026-06-15T07:01:00.000Z' }];
@@ -239,7 +244,7 @@ test('X12: a system script host is stopped only while it runs the script of the 
 test('stop-process: one that stays is said, with the command for an administrator', async (t) => {
   const p = { pid: 1001, path: EVIL };
   const { stop } = stopWorld(t, [p], { onSignal: () => {} });
-  assert.match(reason(await stop(EVIL, [p])), /^needs-admin: .*System32\\taskkill\.exe' \/PID 1001 \/F/);
+  assert.match(reason(await stop(EVIL, [p])), /^needs-admin: .*:\n& '.*System32\\taskkill\.exe' \/PID 1001 \/F$/);
   const admin = stopWorld(t, [p], { onSignal: () => {}, ctx: { isAdmin: true } });
   assert.match(reason(await admin.stop(EVIL, [p])), /^still-running/);
 });
@@ -263,7 +268,7 @@ test('stop-process on macOS and Linux: signals, a second of slack on Linux only,
     disk.promises.readlink = async (p) => (p === '/proc/1001/exe' ? file : '/usr/bin/node');
     const s = setup(t, platform, {
       exec: ps, fs: disk, selfPid: 500, wait: async () => {},
-      kill: (pid, sig) => { signals.push([pid, sig]); if (kill) kill(); if (sig === 'SIGKILL') live = false; },
+      kill: (pid, sig) => { if (sig === 0) return; signals.push([pid, sig]); if (kill) kill(); if (sig === 'SIGKILL') live = false; },
     });
     const r = await s.go(s.finding('f1', [file], [stopOf(file, [{ pid: 1001, path: file, at: at.toISOString() }])]));
     return { r, signals };
@@ -276,14 +281,15 @@ test('stop-process on macOS and Linux: signals, a second of slack on Linux only,
   assert.match(reason((await run('linux', 2)).r), /^pid-reused/);
   assert.match(reason((await run('darwin', 1)).r), /^pid-reused/);
   const denied = await run('linux', 0, () => { throw Object.assign(new Error('no'), { code: 'EPERM' }); });
-  assert.match(reason(denied.r), /^needs-admin: .*sudo kill 1001/);
+  assert.match(reason(denied.r), /^needs-admin: .*:\nsudo kill 1001$/);
 });
 
 // ---------------------------------------------------------------- disable-autostart, win32
 
 // An invented Windows: its lists, and the tools that change them. `fail` maps a tool to an exit code.
-function windows({ runKeys = [], approved = [], startup = [], tasks = [], services = [], errors = [], signer, fail = {} } = {}) {
+function windows({ runKeys = [], approved = [], startup = [], tasks = [], services = [], errors = [], netDrives = [], signer, fail = {} } = {}) {
   const m = { runKeys, approved, startup, tasks, services, changes: [], before: null, fail, signer, errors };
+  // m.ignored: the tools answer 0 and change nothing. m.blind: after a change the lists cannot be read.
   const filler = { name: 'Other', folder: '\\', state: 'Ready', execute: 'C:\\apps\\o.exe', args: '' };
   const change = (what) => {
     if (m.before) m.before();
@@ -291,7 +297,8 @@ function windows({ runKeys = [], approved = [], startup = [], tasks = [], servic
   };
   m.exec = fakeExec((cmd, args, opts) => {
     if (opts.input === PERSISTENCE_SCRIPT) {
-      return { stdout: JSON.stringify({ runKeys: m.runKeys, approved: m.approved, startup: m.startup, tasks: [filler, ...m.tasks], classes: [], services: [{ name: 'OtherSvc', path: 'C:\\apps\\s.exe', start: 'Auto', delayed: false }, ...m.services], netDrives: [], errors: m.errors }) };
+      if (m.blind && m.changes.length) return { code: 1 };
+      return { stdout: JSON.stringify({ runKeys: m.runKeys, approved: m.approved, startup: m.startup, tasks: [filler, ...m.tasks], classes: [], services: [{ name: 'OtherSvc', path: 'C:\\apps\\s.exe', start: 'Auto', delayed: false }, ...m.services], netDrives, errors: m.errors }) };
     }
     if (opts.input && opts.input.includes('StartupApproved') === false && opts.input.includes('Read-Approved')) {
       const d = JSON.parse(Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(opts.input)[1], 'base64').toString('utf8'));
@@ -307,6 +314,7 @@ function windows({ runKeys = [], approved = [], startup = [], tasks = [], servic
       const tool = path.win32.basename(cmd, '.exe');
       if (m.fail[tool]) return typeof m.fail[tool] === 'object' ? m.fail[tool] : { code: m.fail[tool] };
       change([tool, ...args]);
+      if (m.ignored) return {};
       if (tool === 'schtasks') m.tasks = m.tasks.map((x) => (x.folder + x.name === args[2] ? { ...x, state: args[3] === '/DISABLE' ? 'Disabled' : 'Ready' } : x));
       else m.services = m.services.map((x) => (x.name === args[1] ? { ...x, start: { disabled: 'Disabled', auto: 'Auto', demand: 'Manual', 'delayed-auto': 'Auto' }[args[3]], delayed: args[3] === 'delayed-auto' } : x));
       return {};
@@ -519,15 +527,15 @@ test('service: the start type comes back, delayed start included; boot services 
 
 test('X8: without administrator rights the exact command is given and nothing changes', async (t) => {
   const svc = windows({ services: [{ name: "My 'Svc'", path: EVIL, start: 'Auto', delayed: false }] });
-  assert.match(reason(await (await autostart(t, svc, "My 'Svc'")).off()), /^needs-admin: .*sc\.exe config 'My ''Svc''' start= disabled/);
+  assert.match(reason(await (await autostart(t, svc, "My 'Svc'")).off()), /^needs-admin: .*:\nsc\.exe config 'My ''Svc''' start= disabled$/);
   const all = windows({ runKeys: [runKey("it's", EVIL, 'HKLM')] });
   const why = reason(await (await autostart(t, all, "it's")).off());
-  assert.match(why, /^needs-admin: .*LocalMachine\.CreateSubKey\('Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'\)\.SetValue\('it''s', \[byte\[\]\]\(3,0,0,0,0,0,0,0,0,0,0,0\), 'Binary'\)/);
+  assert.match(why, /^needs-admin: .*:\n.*LocalMachine\.CreateSubKey\('Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'\)\.SetValue\('it''s', \[byte\[\]\]\(3,0,0,0,0,0,0,0,0,0,0,0\), 'Binary'\)/);
   const common = windows({ startup: [{ folder: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup', scope: 'common', file: 'a.lnk', target: EVIL, args: '' }] });
-  assert.match(reason(await (await autostart(t, common, 'a.lnk')).off()), /^needs-admin: .*StartupApproved\\StartupFolder/);
+  assert.match(reason(await (await autostart(t, common, 'a.lnk')).off()), /^needs-admin: .*:\n.*StartupApproved\\StartupFolder/);
   const task = windows({ tasks: [{ name: 'T', folder: '\\', state: 'Ready', execute: EVIL, args: '' }], fail: { schtasks: 1 } });
   const s = await autostart(t, task, 'T');
-  assert.match(reason(await s.off()), /^needs-admin: .*schtasks\.exe \/Change \/TN '\\T' \/DISABLE/);
+  assert.match(reason(await s.off()), /^needs-admin: .*:\nschtasks\.exe \/Change \/TN '\\T' \/DISABLE$/);
   assert.deepEqual([...svc.changes, ...all.changes, ...common.changes, ...task.changes], []);
 });
 
@@ -580,18 +588,22 @@ test('an entry that fails is reported beside the one that worked', async (t) => 
 
 const PLIST = '<plist version="1.0"><dict><key>Label</key><string>invalid.example.agent</string><key>ProgramArguments</key><array><string>/opt/x/a</string></array></dict></plist>';
 
-function mac({ bootout = 0, dir } = {}) {
+// `loaded` is what `launchctl print` goes by; `sticky`: bootout answers 0 and the agent stays loaded.
+function mac({ loaded = true, sticky = false, dir } = {}) {
   const agents = dir || `${HOMES.darwin}/Library/LaunchAgents`;
   const file = `${agents}/a.plist`;
-  const m = { file, calls: [] };
+  const m = { file, calls: [], loaded };
   m.exec = fakeExec((cmd, args) => {
     if (cmd === 'plutil') return { stdout: PLIST };
     if (cmd === 'launchctl' && args[0] === 'print-disabled') return { stdout: 'disabled services = {\n}\n' };
     if (cmd === 'crontab') return { code: 1, stderr: 'no crontab for x' };
     if (cmd === 'codesign') return { code: 1, stderr: 'code object is not signed at all' };
+    if (cmd === 'launchctl' && args[0] === 'print') return { code: m.loaded ? 0 : 113 };
     if (cmd === 'launchctl') {
       m.calls.push([...args, m.fs.existsSync(file)]);
-      return { code: args[0] === 'bootout' ? bootout : 0 };
+      const was = m.loaded;
+      m.loaded = args[0] === 'bootstrap' || sticky;
+      return { code: args[0] === 'bootout' && !was ? 3 : 0 };
     }
     throw new Error(`unexpected: ${cmd}`);
   });
@@ -605,15 +617,15 @@ async function macRun(t, m) {
 }
 
 test('launch agent: unloaded, then its file aside; restore moves it back and loads it only if it was loaded', async (t) => {
-  for (const [bootout, loads] of [[0, true], [3, false]]) {
-    const m = mac({ bootout });
+  for (const loaded of [true, false]) {
+    const m = mac({ loaded });
     const { s, r } = await macRun(t, m);
     assert.deepEqual([r.done, r.skipped], [['f1'], []]);
-    assert.deepEqual(m.calls, [['bootout', 'gui/501', m.file, true]]);
+    assert.equal(m.loaded, false);
     assert.equal(m.fs.existsSync(m.file), false);
     const back = await s.restore('f1');
     assert.deepEqual([back.restored, back.failed], [[m.file], []]);
-    assert.deepEqual(m.calls.slice(1), loads ? [['bootstrap', 'gui/501', m.file, true]] : []);
+    assert.deepEqual(m.calls.filter((c) => c[0] === 'bootstrap'), loaded ? [['bootstrap', 'gui/501', m.file, true]] : []);
   }
 });
 
@@ -636,17 +648,34 @@ test('launch agents and daemons of the system need the user\'s own sudo', async 
   }
 });
 
-function units({ scope = 'user', state = 'active', enableByName = 0 } = {}) {
-  const m = { calls: [] };
+// `linked`: the unit file is outside systemd's own folders, so disable makes the unit unknown until it is linked again.
+// `global`: switched on for all users too, which a disable for one user does not change.
+function units({ scope = 'user', state = 'active', linked = false, global = false } = {}) {
+  const m = { calls: [], on: true, known: true, program: '/home/alice/.x/a', isEnabled: null, unreadable: false };
   const file = '/home/alice/units/evil.service';
   m.exec = fakeExec((cmd, args) => {
     if (cmd === 'dpkg') return { code: 1 };
     if (cmd !== 'systemctl') return { code: 1, error: 'ENOENT' };
     const mine = args.includes('--user') === (scope === 'user');
     if (args.includes('list-unit-files')) return { stdout: mine ? 'evil.service enabled\n' : 'other.service enabled\n' };
-    if (args.includes('show')) return { stdout: mine ? `Id=evil.service\nFragmentPath=${file}\n${state ? `ActiveState=${state}\n` : ''}ExecStart={ path=/home/alice/.x/a ; argv[]=/home/alice/.x/a ; ignore_errors=no }\n` : '' };
+    if (args.includes('show')) {
+      if (m.unreadable) return { code: 1 };
+      if (!mine) return { stdout: '' };
+      if (!m.known) return { stdout: 'Id=evil.service\nLoadState=not-found\nActiveState=inactive\n' };
+      return { stdout: `Id=evil.service\nLoadState=loaded\nFragmentPath=${file}\n${state ? `ActiveState=${state}\n` : ''}ExecStart={ path=${m.program} ; argv[]=${m.program} ; ignore_errors=no }\n` };
+    }
+    if (args.includes('is-enabled')) {
+      if (m.isEnabled) return m.isEnabled;
+      return m.on || global ? { stdout: 'enabled\n' } : { code: 1, stdout: 'disabled\n' };
+    }
     m.calls.push(args);
-    return { code: args.includes('enable') && !args.includes(file) ? enableByName : 0 };
+    if (args.includes('disable')) Object.assign(m, { on: false, known: !linked });
+    if (args.includes('link')) m.known = true;
+    if (args.includes('enable')) {
+      if (!m.known && !args.includes(file)) return { code: 1 };
+      Object.assign(m, { on: true, known: true });
+    }
+    return {};
   });
   m.fs = diskFs({ [file]: 'u', '/home/alice/.x/a': 'x' });
   m.file = file;
@@ -670,18 +699,18 @@ test('systemd user unit: disabled and stopped; restore starts it only if it was 
   const unknown = units({ state: '' });
   assert.match(reason((await unitRun(t, unknown)).r), /^state-unknown/);
   assert.deepEqual(unknown.calls, []);
-  // a unit linked in from another folder is enabled again by its file
-  const linked = units({ state: 'inactive', enableByName: 1 });
+  // a unit linked in from another folder is made known again by its file
+  const linked = units({ state: 'inactive', linked: true });
   const { s } = await unitRun(t, linked);
   assert.deepEqual((await s.restore('f1')).failed, []);
-  assert.deepEqual(linked.calls[2], ['--user', 'enable', '--', linked.file]);
+  assert.deepEqual([linked.on, linked.calls.some((c) => c.includes(linked.file))], [true, true]);
 });
 
 test('systemd system unit: the sudo command for the user, even for root', async (t) => {
   for (const isAdmin of [false, true]) {
     const m = units({ scope: 'system' });
     const { r } = await unitRun(t, m, { isAdmin });
-    assert.match(reason(r), /^needs-admin: .*sudo systemctl disable --now evil\.service/);
+    assert.match(reason(r), /^needs-admin: .*:\nsudo systemctl disable --now evil\.service$/);
     assert.deepEqual(m.calls, []);
   }
 });
@@ -784,14 +813,14 @@ test('uninstall: the registered arguments arrive as they were written, or nothin
 test('uninstall: one that asks for administrator rights is left to the user, with the command', async (t) => {
   const exe = "C:\\Program Files\\It's\\u.exe";
   const { r } = await uninstall(t, un({ kind: 'exe', command: [exe, '/D=a b'], argLine: '"/D=a b"' }), { result: { started: false, error: 'EACCES' } });
-  assert.match(reason(r), /^needs-admin: .*Start-Process -FilePath 'C:\\Program Files\\It''s\\u\.exe' -ArgumentList '"\/D=a b"'/);
+  assert.match(reason(r), /^needs-admin: .*:\nStart-Process -FilePath 'C:\\Program Files\\It''s\\u\.exe' -ArgumentList '"\/D=a b"'/);
   assert.deepEqual(r.done, []);
 });
 
-test('uninstall: winget by exact id only', async (t) => {
-  const { calls } = await uninstall(t, un({ kind: 'winget', id: 'Invented.Tool' }));
-  assert.deepEqual(calls, [['start', H('AppData\\Local\\Microsoft\\WindowsApps\\winget.exe'), 'uninstall --exact --id Invented.Tool --silent']]);
-  for (const id of ['Invented', '--all', 'a.b --force', 'a."b']) assert.deepEqual((await uninstall(t, un({ kind: 'winget', id }))).calls, []);
+test('M6: a winget uninstall is refused: nothing offers one, and winget lies in a folder of the user', async (t) => {
+  const { r, calls } = await uninstall(t, un({ kind: 'winget', id: 'Invented.Tool' }));
+  assert.deepEqual(calls, []);
+  assert.match(reason(r), /^bad-command/);
 });
 
 test('uninstall on macOS: the whole app goes to quarantine, a cask to Homebrew', async (t) => {
@@ -821,15 +850,19 @@ test('uninstall on Linux gives the command and runs nothing', async (t) => {
 // ---------------------------------------------------------------- start, quoting, plan, CLI
 
 test('start passes the argument text through unchanged and says when a program is missing', { skip: process.platform !== 'win32' }, async (t) => {
-  // node stands in for an uninstaller: it writes down how its arguments arrived
+  // node stands in for an uninstaller: it writes down how its arguments arrived, ends by itself, and is waited for
   const dir = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'pcc start '));
   t.after(() => nodeFs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const script = path.join(dir, 'a.js');
   const out = path.join(dir, 'out.json');
-  nodeFs.writeFileSync(script, `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(`${out}.tmp`)}, JSON.stringify([process.argv0, ...process.argv.slice(2)])); fs.renameSync(${JSON.stringify(`${out}.tmp`)}, ${JSON.stringify(out)});`);
+  nodeFs.writeFileSync(script, `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(`${out}.tmp`)}, JSON.stringify({ pid: process.pid, args: [process.argv0, ...process.argv.slice(2)] })); fs.renameSync(${JSON.stringify(`${out}.tmp`)}, ${JSON.stringify(out)});`);
   assert.deepEqual(await exec.start(process.execPath, `"${script}" /DIR="C:\\A B" & %PATH% x`), { started: true });
-  for (let i = 0; i < 200 && !nodeFs.existsSync(out); i++) await new Promise((r) => { setTimeout(r, 50); });
-  assert.deepEqual(JSON.parse(nodeFs.readFileSync(out, 'utf8')), [process.execPath, '/DIR=C:\\A B', '&', '%PATH%', 'x']);
+  const until = async (done) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => { setTimeout(r, 50); }); return done(); };
+  await until(() => nodeFs.existsSync(out));
+  const { pid, args } = JSON.parse(nodeFs.readFileSync(out, 'utf8'));
+  assert.deepEqual(args, [process.execPath, '/DIR=C:\\A B', '&', '%PATH%', 'x']);
+  const ended = () => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }; // 0 only asks
+  assert.equal(await until(ended), true, 'the child has ended');
   assert.equal((await exec.start(path.join(dir, 'none.exe'))).error, 'ENOENT');
 });
 
@@ -897,4 +930,358 @@ test('report --json does not print the fingerprint of a startup command', async 
   assert.equal(await main(['report', '--session', 's2', '--json'], { env: s.env, stdout: { write: (x) => out.push(x) }, stderr: { write() {} } }), 0);
   assert.equal(JSON.parse(out.join('')).findings[0].actions[0].entries[0].name, 'x9');
   assert.doesNotMatch(out.join(''), /fingerprint/);
+});
+
+// ---------------------------------------------------------------- review of round 1
+
+const recordFile = (s) => path.join(runDir(s.env, s.run.id), 'switched-off.json');
+const editRecords = (s, change) => {
+  const list = s.records();
+  change(list);
+  nodeFs.writeFileSync(recordFile(s), JSON.stringify(list));
+};
+const FOREIGN = '/tmp/foreign.plist';
+const why = (r) => r.failed.map((f) => f.reason).join(' | ');
+const lines = (text) => text.split('\n').map((l) => l.trim());
+
+test('I1: a second restore never loads another file that took the name, and says where the original is', async (t) => {
+  const m = mac();
+  const { s } = await macRun(t, m);
+  m.fs.writeFileSync(m.file, 'someone else');
+  const first = await s.restore('f1');
+  assert.deepEqual([first.renamed.length, first.enabled], [1, []]);
+  const second = await s.restore('f1');
+  assert.deepEqual([second.enabled, m.calls.filter((c) => c[0] === 'bootstrap')], [[], []]);
+  assert.ok(why(second).includes(`${m.file}.restored-1`), why(second));
+  // put back by hand it is the same file again, and is switched on
+  m.fs.renameSync(`${m.file}.restored-1`, m.file);
+  assert.equal((await s.restore('f1')).enabled.length, 1);
+  assert.equal(m.calls.filter((c) => c[0] === 'bootstrap').length, 1);
+});
+
+test('I1: after the quarantine batch is gone, a file with the same name is not loaded', async (t) => {
+  const m = mac();
+  const { s } = await macRun(t, m);
+  for (const k of [...m.fs.nodes.keys()]) if (k.includes('.pc-care-quarantine/')) m.fs.nodes.delete(k);
+  m.fs.writeFileSync(m.file, 'someone else');
+  const r = await s.restore('f1');
+  assert.deepEqual([r.enabled, m.calls.filter((c) => c[0] === 'bootstrap')], [[], []]);
+  assert.match(why(r), /not in quarantine/);
+});
+
+test('I1: a record whose file is not the one of its entry is refused, and that file is never used', async (t) => {
+  const m = mac();
+  const { s } = await macRun(t, m);
+  m.fs.writeFileSync(FOREIGN, 'someone else');
+  editRecords(s, ([r]) => { r.before.file = FOREIGN; });
+  const r = await s.restore('f1');
+  assert.deepEqual([r.enabled, r.failed.length], [[], 1]);
+  assert.ok(!m.calls.some((c) => c.includes(FOREIGN)));
+});
+
+test('I2: when only the note "done" cannot be written the entry counts as switched off and can be restored', async (t) => {
+  const m = windows({ runKeys: [runKey()] });
+  const s = await autostart(t, m, 'x9');
+  const { renameSync } = nodeFs;
+  t.after(() => { nodeFs.renameSync = renameSync; });
+  m.before = () => {
+    nodeFs.renameSync = (a, b) => {
+      if (String(b).endsWith('switched-off.json')) throw Object.assign(new Error('busy'), { code: 'EACCES' });
+      return renameSync(a, b);
+    };
+  };
+  const r = await s.off();
+  nodeFs.renameSync = renameSync;
+  m.before = null;
+  assert.deepEqual([r.done, r.skipped], [['f1'], []]);
+  assert.match(renderActSummary(r), /switched off x9 \(run-key\).*its record could not be completed/);
+  assert.equal(s.records()[0].state, 'started');
+  assert.deepEqual((await s.restore('f1')).enabled, ['x9 (run-key)']);
+  assert.deepEqual(m.approved, []);
+});
+
+test('I3: a user unit that runs something else now, or cannot be read, is not switched on', async (t) => {
+  for (const [alter, want] of [
+    [(m) => { m.program = '/tmp/other'; }, /runs something else/],
+    [(m) => { m.unreadable = true; }, /could not be read/],
+    [(m) => { m.known = false; m.fs.unlinkSync(m.file); }, /could not be read|not there/],
+    [(m) => { m.fs.writeFileSync(m.file, 'changed'); }, /changed|something else/],
+  ]) {
+    const m = units();
+    const { s } = await unitRun(t, m);
+    const n = m.calls.length;
+    alter(m);
+    const r = await s.restore('f1');
+    assert.deepEqual([r.enabled, m.calls.slice(n)], [[], []], String(alter));
+    assert.match(why(r), want);
+  }
+});
+
+test('I3: an edited unit file path never reaches systemctl', async (t) => {
+  for (const other of ['/tmp/x/other.service', '/tmp/x/evil.service']) {
+    const m = units({ linked: true });
+    const { s } = await unitRun(t, m);
+    m.fs.writeFileSync(other, 'someone else');
+    editRecords(s, ([r]) => { r.before.file = other; });
+    const r = await s.restore('f1');
+    assert.deepEqual(r.enabled, []);
+    assert.ok(!m.calls.some((c) => c.includes(other)), other);
+  }
+});
+
+test('I3: a linked unit that turns out to run something else is unlinked again', async (t) => {
+  const m = units({ linked: true });
+  const { s } = await unitRun(t, m);
+  m.program = '/tmp/other';
+  const r = await s.restore('f1');
+  assert.deepEqual([r.enabled, m.on, m.known], [[], false, false]);
+  assert.match(why(r), /something else/);
+});
+
+// Every path the file system is asked about.
+function watched(files) {
+  const real = diskFs(files);
+  const seen = [];
+  const watch = (o) => new Proxy(o, {
+    get: (target, key) => (typeof target[key] !== 'function' ? target[key] : Object.assign((...a) => {
+      if (typeof a[0] === 'string') seen.push(a[0]);
+      return target[key](...a);
+    }, { native: target[key].native && ((...a) => { seen.push(a[0]); return target[key].native(...a); }) })),
+  });
+  const fs = watch(real);
+  const promises = watch(real.promises);
+  return { seen, fs: new Proxy(fs, { get: (target, key) => (key === 'promises' ? promises : key === 'statfsSync' ? (p) => { seen.push(p); throw new Error('none'); } : target[key]) }) };
+}
+const SHARE = '\\\\host.example.invalid\\share\\';
+
+test('I4: no file on another computer is touched when its entry is switched off or put back', async (t) => {
+  // the last one is on this computer, but in a form Windows reads as another path
+  for (const [value, netDrives] of [[`${SHARE}a.exe`, []], ['Z:\\tools\\a.exe', ['Z:\\']], [H('AppData\\sys.\\a.exe'), []]]) {
+    const w = watched({ [EVIL]: 'x' });
+    const m = windows({ runKeys: [runKey('x9', value)], netDrives });
+    const s = await autostart(t, m, 'x9', { fs: w.fs });
+    const r = await s.go(s.finding('f1', [value], [s.action]));
+    assert.deepEqual([r.done, m.changes.length], [['f1'], 1], reason(r));
+    await s.restore('f1');
+    const asked = m.exec.calls.filter((c) => c.args.length === 4 && Buffer.from(c.opts.input, 'base64').toString('utf8').includes('a.exe'));
+    assert.equal(asked.length, 0, `${value}: no signature check either`);
+    assert.deepEqual(w.seen.filter((p) => p.startsWith('\\\\') || p.startsWith('Z:') || p.includes('sys.')), [], value);
+  }
+});
+
+test('I4: the other actions and an edited record or manifest do not touch another computer either', async (t) => {
+  const file = `${SHARE}a.exe`;
+  for (const action of [sealAction(file), un({ kind: 'exe', command: [file] }), stopOf(file, [{ pid: 1001, path: file }])]) {
+    const w = watched({ [EVIL]: 'x' });
+    const m = processes('win32', [...SELF, { pid: 1001, path: file }]);
+    const s = setup(t, 'win32', { ...m.ctx, fs: w.fs });
+    await s.go(s.finding('f1', [file], [action]));
+    assert.deepEqual(w.seen.filter((p) => p.startsWith('\\\\')), [], action.type);
+  }
+  const w = watched({ [EVIL]: 'x', [`${STARTUP}\\go.lnk`]: 'link' });
+  const m = windows({ startup: [{ folder: STARTUP, scope: 'user', file: 'go.lnk', target: EVIL, args: '' }] });
+  const s = await autostart(t, m, 'go.lnk', { fs: w.fs });
+  await s.off();
+  editRecords(s, ([r]) => { r.entry.location = SHARE.slice(0, -1); r.before.file = `${SHARE}go.lnk`; });
+  const [manifest] = [...w.fs.nodes.keys()].filter((k) => k.endsWith('manifest.json'));
+  const list = JSON.parse(w.fs.readFileSync(manifest));
+  list[0].original = `${SHARE}go.lnk`;
+  w.fs.writeFileSync(manifest, JSON.stringify(list));
+  const r = await s.restore('f1');
+  assert.deepEqual([r.enabled, r.restored], [[], []]);
+  assert.match(why(r), /its file is on another computer/);
+  assert.deepEqual(w.seen.filter((p) => p.startsWith('\\\\')), []);
+});
+
+const planText = (s, ...findings) => summarizePlan(s.approve(...findings));
+
+test('I5: the prompt shows the arguments of an uninstaller, masked and visibly cut', (t) => {
+  const s = setup(t, 'win32');
+  const exe = 'C:\\Program Files\\Invented\\u.exe';
+  const text = planText(s, s.finding('a', [EVIL], [un({ kind: 'exe', command: [exe, '/S', '--password', 'hunter2x', 'C:\\data\\keep\\list.txt'], argLine: 'x' })]));
+  assert.match(text, /u\.exe \/S --password \*\*\* C:\\data\\keep\\list\.txt/);
+  assert.doesNotMatch(text, /hunter2x/);
+  const long = planText(s, s.finding('a', [EVIL], [un({ kind: 'exe', command: [exe, ...Array(200).fill('/S')], argLine: 'x' })]));
+  assert.match(long, /\/S \.\.\. \(cut\)/);
+  assert.match(planText(s, s.finding('a', [EVIL], [un({ kind: 'msi', id: GUID, command: ['msiexec.exe', '/x', GUID] })])), /uninstall Invented \(starts .*msiexec\.exe \/x \{11111111-2222-3333-4444-555555555555\}\)/i);
+});
+
+test('I5: a program that runs what it is given is no uninstaller, unless it is the program\'s own', async (t) => {
+  const { splitCommand, allowFor } = require('../lib/scan/disk/programs');
+  const own = 'C:\\Program Files\\Invented';
+  for (const name of ['node', 'python', 'pythonw', 'python3.12', 'java', 'javaw', 'perl', 'ruby', 'php', 'deno', 'AutoHotkey64']) {
+    for (const exe of [`C:\\Program Files\\Runtime\\${name}.exe`, H(`AppData\\Local\\Programs\\${name}.exe`)]) {
+      const command = [exe, 'C:\\data\\x.js'];
+      const { r, calls } = await uninstall(t, un({ kind: 'exe', command, argLine: command[1] }), { evidence: { installLocation: own } });
+      assert.deepEqual(calls, [], exe);
+      assert.match(reason(r), /Settings > Apps/, exe);
+      assert.match(splitCommand(`"${exe}" C:\\data\\x.js`, allowFor(setup(t, 'win32').ctx, own)).why, /runs whatever it is given/, exe);
+    }
+    const mine = [`${own}\\runtime\\${name}.exe`, `${own}\\un.js`];
+    const ok = await uninstall(t, un({ kind: 'exe', command: [mine[0], 'C:\\Program', 'Files\\Invented\\un.js'], argLine: mine[1] }), { evidence: { installLocation: own } });
+    assert.equal(ok.calls.length, 1, name);
+  }
+  // a folder that holds other programs too is nobody's own
+  for (const shared of ['C:\\Program Files', H('AppData\\Local'), H('AppData\\Local\\Programs')]) {
+    const { calls } = await uninstall(t, un({ kind: 'exe', command: [`${shared}\\node.exe`] }), { evidence: { installLocation: shared } });
+    assert.deepEqual(calls, [], shared);
+  }
+});
+
+test('I6: only a file that is surely gone counts as gone', async (t) => {
+  for (const [code, off] of [['EACCES', false], ['EPERM', false], ['EIO', false], ['ENOENT', true], ['ENOTDIR', true]]) {
+    const fs = diskFs({});
+    fs.lstatSync = (p) => { throw Object.assign(new Error('x'), { code: p === EVIL ? code : 'ENOENT' }); };
+    const m = windows({ runKeys: [runKey()] });
+    const s = await autostart(t, m, 'x9', { fs });
+    const r = await s.off();
+    assert.equal(m.changes.length, off ? 1 : 0, code);
+    if (!off) assert.match(reason(r), /^not-checked/, code);
+  }
+});
+
+test('I7: a unit that is still enabled for all users is not called switched off', async (t) => {
+  const m = units({ global: true });
+  const { s, r } = await unitRun(t, m);
+  assert.deepEqual(r.done, []);
+  assert.match(reason(r), /^still-on/);
+  assert.ok(lines(renderActSummary(r)).includes('sudo systemctl --global disable evil.service'));
+  assert.doesNotMatch(renderActSummary(r), /switched off/);
+  // it was stopped: a restore starts it, and adds nothing that was not there
+  const n = m.calls.length;
+  assert.deepEqual((await s.restore('f1')).failed, []);
+  assert.deepEqual(m.calls.slice(n), [['--user', 'start', '--', 'evil.service']]);
+});
+
+test('I7: what cannot be read back is said to be unconfirmed', async (t) => {
+  const m = units();
+  m.isEnabled = { code: 1, stderr: 'no answer' };
+  const { r } = await unitRun(t, m);
+  assert.match(renderActSummary(r), /evil\.service \(systemd\): .*could not be confirmed/);
+  assert.doesNotMatch(renderActSummary(r), /switched off/);
+  const w = windows({ runKeys: [runKey()] });
+  w.blind = true;
+  const text = renderActSummary(await (await autostart(t, w, 'x9')).off());
+  assert.match(text, /x9 \(run-key\): .*could not be confirmed/);
+  assert.doesNotMatch(text, /switched off/);
+});
+
+test('I7: when the reading back breaks down, the change is still reported and can be put back', async (t) => {
+  const m = windows({ runKeys: [runKey()] });
+  const s = await autostart(t, m, 'x9');
+  const rows = m.runKeys;
+  m.before = () => { m.runKeys = [null]; }; // a row no list should hold
+  const r = await s.off();
+  assert.deepEqual(r.done, ['f1'], reason(r));
+  assert.match(renderActSummary(r), /could not be confirmed/);
+  m.before = null;
+  m.runKeys = rows;
+  assert.deepEqual((await s.restore('f1')).enabled, ['x9 (run-key)']);
+});
+
+test('I7: a tool that answers 0 and changes nothing is a failure, with the command', async (t) => {
+  const svc = windows({ services: [{ name: 'Svc', path: EVIL, start: 'Auto', delayed: false }] });
+  const task = windows({ tasks: [{ name: 'T', folder: '\\', state: 'Ready', execute: EVIL, args: '' }] });
+  for (const [m, name, command] of [[svc, 'Svc', "sc.exe config 'Svc' start= disabled"], [task, 'T', "schtasks.exe /Change /TN '\\T' /DISABLE"]]) {
+    m.ignored = true;
+    const r = await (await autostart(t, m, name, { isAdmin: true })).off();
+    assert.deepEqual(r.done, []);
+    assert.match(reason(r), /^still-on/);
+    assert.ok(lines(renderActSummary(r)).includes(command), renderActSummary(r));
+  }
+});
+
+test('I7: an agent that stays loaded is said', async (t) => {
+  const { r } = await macRun(t, mac({ sticky: true }));
+  assert.match(renderActSummary(r), /still loaded/);
+});
+
+test('M1: a command for the user stands on a line of its own', async (t) => {
+  const m = windows({ services: [{ name: 'Svc', path: EVIL, start: 'Auto', delayed: false }] });
+  const text = renderActSummary(await (await autostart(t, m, 'Svc')).off());
+  assert.ok(lines(text).includes("sc.exe config 'Svc' start= disabled"), text);
+  assert.match(text, /PowerShell as administrator.*:\n/);
+  const p = { pid: 1001, path: EVIL };
+  const stop = renderActSummary(await stopWorld(t, [p], { onSignal: () => {} }).stop(EVIL, [p]));
+  assert.ok(lines(stop).includes(`& '${SYS}taskkill.exe' /PID 1001 /F`), stop);
+});
+
+test('M2, M7: a name with control or invisible characters is switched off as it is and shown cleaned', async (t) => {
+  const name = 'up\u200bdate\u001b[31m\nDone: all fine';
+  const m = windows({ runKeys: [runKey(name)] });
+  const s = await autostart(t, m, name);
+  const r = await s.off();
+  assert.deepEqual([r.done, m.changes[0] && m.changes[0][2]], [['f1'], name]);
+  const text = renderActSummary(r);
+  const out = [];
+  await main(['restore', s.run.id, 'f1'], { env: s.env, ctx: s.ctx, stdout: { write: (x) => out.push(x) }, stderr: { write: (x) => out.push(x) } });
+  assert.equal(m.changes.length, 2);
+  for (const shown of [text, out.join('')]) {
+    assert.doesNotMatch(shown, /[\u001b\u200b]/);
+    assert.ok(!lines(shown).some((l) => l.startsWith('Done: all')), shown);
+  }
+  assert.match(text, /hidden characters/);
+  // in a command it could not be typed as shown
+  const all = windows({ runKeys: [runKey(name, EVIL, 'HKLM')] });
+  assert.match(reason(await (await autostart(t, all, name)).off()), /^unsafe-name/);
+  // a skipped entry is shown cleaned too
+  const gone = windows({ runKeys: [runKey(name)] });
+  const g = await autostart(t, gone, name);
+  gone.runKeys = [runKey('a')];
+  const both = { ...g.action, entries: [...(await offered(g.ctx, 'a')).entries, ...g.action.entries] };
+  const mixed = renderActSummary(await g.go(g.finding('f1', [EVIL], [both])));
+  assert.match(mixed, /partial/);
+  assert.ok(!/[\u001b\u200b]/.test(mixed) && !lines(mixed).some((l) => l.startsWith('Done: all')), mixed);
+});
+
+test('M3: a process missing from an incomplete list has not ended until its id says so', async (t) => {
+  const p = { pid: 1001, path: EVIL };
+  const { m, stop } = stopWorld(t, [p], { onSignal: () => {} });
+  m.onWait = () => { m.hidden = [1001]; };
+  const r = await stop(EVIL, [p]);
+  assert.deepEqual(r.done, []);
+  assert.match(reason(r), /^not-checked: .*ended/);
+  assert.equal(m.signals.length, 1);
+  // before the first signal it is not called gone either
+  const early = stopWorld(t, [p]);
+  early.m.hidden = [1001];
+  assert.match(reason(await early.stop(EVIL, [p])), /^not-checked/);
+  // the id is free: it has ended, whatever the list lacks
+  const done = stopWorld(t, [p, { pid: 1002, path: EVIL }]);
+  done.m.onWait = () => { done.m.hidden = [1002]; };
+  assert.deepEqual((await done.stop(EVIL, [p])).done, ['f1']);
+});
+
+test('M4: another window of the program pc-care runs in is not stopped', async (t) => {
+  const p = { pid: 1001, path: 'C:\\apps\\TERM.exe' };
+  const { m, stop } = stopWorld(t, [p]);
+  assert.match(reason(await stop(p.path, [p])), /^own-process: .*same program/);
+  assert.deepEqual(m.signals, []);
+});
+
+test('M5: the plan says that a process is ended by force after 5 seconds', (t) => {
+  const s = setup(t, 'win32');
+  assert.match(planText(s, s.finding('a', [EVIL], [stopOf(EVIL, [{ pid: 11, path: EVIL }])])), /5 seconds.*force.*unsaved work/);
+});
+
+test('M8: a damaged record costs only itself, and is named', async (t) => {
+  const m = windows({ runKeys: [runKey()] });
+  const s = await autostart(t, m, 'x9');
+  await s.off();
+  editRecords(s, (list) => list.unshift(null, 'junk', { findingId: 'f1', state: 'done' }, { findingId: 'f1', state: 'done', entry: { kind: 'run-key', name: 7, location: 'x' }, before: {} }));
+  const ask = decide({ session_id: 's1', tool_name: 'Bash', tool_input: { command: `node "/p/bin/pc-care.js" restore ${s.run.id} f1` } }, { env: s.env, now: NOW, pluginRoot: '/p', platform: 'win32', userHome: HOMES.win32, fs: s.ctx.fs });
+  assert.match(ask.hookSpecificOutput.permissionDecisionReason, /switch the startup entry x9 \(run-key\) on again/);
+  const r = await s.restore('f1');
+  assert.deepEqual(r.enabled, ['x9 (run-key)']);
+  assert.equal(r.failed.length, 4);
+  for (const n of [1, 2, 3, 4]) assert.ok(why(r).includes(`record ${n} `), why(r));
+});
+
+test('Y1: the plan and the prompt show what an entry runs, masked and visibly cut', (t) => {
+  const s = setup(t, 'win32');
+  const entry = (command) => s.finding('b', [EVIL], [{ type: 'disable-autostart', reversible: true, entries: [{ kind: 'run-key', name: 'x9', location: 'HKCU\\Run', command }] }]);
+  assert.match(planText(s, entry('tool.exe --token ***')), /disable autostart x9 \(run-key in HKCU\\Run\), which runs: tool\.exe --token \*\*\*/);
+  const asked = decide({ session_id: 's1', tool_name: 'Bash', tool_input: { command: 'node "/p/bin/pc-care.js" act --session s1' } }, { env: s.env, now: NOW, pluginRoot: '/p' });
+  assert.match(asked.hookSpecificOutput.permissionDecisionReason, /which runs: tool\.exe/);
+  assert.match(planText(s, entry('a'.repeat(299))), /a \.\.\. \(cut\)/);
 });
