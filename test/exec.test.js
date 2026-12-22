@@ -28,3 +28,10 @@ test('run: output cut at the cap sets truncated: true; a small output has no suc
   const small = await exec.run(process.execPath, ['-e', "process.stdout.write('ok')"]);
   assert.deepEqual(small, { code: 0, stdout: 'ok', stderr: '', timedOut: false });
 });
+
+test('run: env is added on top of the own environment, and the output cap can be raised', async () => {
+  const script = 'process.stdout.write([process.env.PCC_EXTRA, !!(process.env.PATH || process.env.Path)].join())';
+  assert.equal((await exec.run(process.execPath, ['-e', script], { env: { PCC_EXTRA: 'x' } })).stdout, 'x,true');
+  const big = await exec.run(process.execPath, ['-e', "process.stdout.write('a'.repeat(3 << 20))"], { maxOutput: 4 << 20 });
+  assert.deepEqual([big.stdout.length, big.truncated], [3 << 20, undefined]);
+});

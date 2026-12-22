@@ -1,0 +1,5 @@
+    1 /sbin/launchd
+  321 /Applications/My Editor.app/Contents/MacOS/My Editor
+  400 helper
+  500 /usr/local/bin/tool
+  900 /usr/local/bin/late

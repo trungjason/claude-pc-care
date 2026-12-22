@@ -1,0 +1,8 @@
+[
+  {"ProcessId":0,"ParentProcessId":0,"Name":"System Idle Process","ExecutablePath":null,"CommandLine":null,"CreationDate":null},
+  {"ProcessId":4,"ParentProcessId":0,"Name":"System","ExecutablePath":null,"CommandLine":null,"CreationDate":"2026-12-20T08:00:00.0000000Z"},
+  {"ProcessId":900,"ParentProcessId":4,"Name":"parent.exe","ExecutablePath":"C:\\Tools\\parent.exe","CommandLine":"\"C:\\Tools\\parent.exe\" --serve","CreationDate":"2026-12-20T08:00:05.0000000Z"},
+  {"ProcessId":1200,"ParentProcessId":900,"Name":"child.exe","ExecutablePath":"{HOME}\\AppData\\Local\\Temp\\child.exe","CommandLine":"child.exe --name \"two words\" é","CreationDate":"2026-12-20T09:00:00.0000000Z"},
+  {"ProcessId":1300,"ParentProcessId":2000,"Name":"orphan.exe","ExecutablePath":"C:\\Tools\\orphan.exe","CommandLine":"orphan.exe","CreationDate":"2026-12-20T07:00:00.0000000Z"},
+  {"ProcessId":2000,"ParentProcessId":4,"Name":"reused.exe","ExecutablePath":"C:\\Tools\\reused.exe","CommandLine":"reused.exe","CreationDate":"2026-12-20T10:00:00.0000000Z"}
+]

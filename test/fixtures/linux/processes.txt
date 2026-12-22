@@ -1,0 +1,4 @@
+      1       0 root                             Mon Dec  7 09:05:03 2026 /sbin/init splash
+      2       0 root                             Mon Dec  7 09:05:03 2026 [kthreadd]
+    123       1 alice                            Sun Dec 20 10:00:00 2026 node {HOME}/My App/server.js --port 3000
+    124     123 alice                            Sun Dec 20 10:00:01 2026 /tmp/.x/payload
