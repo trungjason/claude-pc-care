@@ -908,3 +908,18 @@ test('Q0c: an unreadable cache folder is said once with a count and makes the sc
   const gone = await scanCachesDetailed(mk('win32', {}).ctx);
   assert.deepEqual([gone.partial, gone.notes], [false, []]);
 });
+
+test('the budget stops the listing of one folder with very many files; what was seen is still offered', async () => {
+  const temp = at('win32', 'AppData', 'Local', 'Temp');
+  const files = {};
+  for (let i = 0; i < 200; i++) files[path.win32.join(temp, `f${String(i).padStart(3, '0')}.tmp`)] = { size: 1, mtimeMs: NOW_MS - 9 * DAY };
+  const { ctx } = mk('win32', files, { budgetMs: 1000 });
+  let now = 0;
+  const base = ctx.fs.promises;
+  ctx.clock = () => now;
+  ctx.scanStartedAt = 0;
+  ctx.fs = { promises: { ...base, lstat: async (p) => { now += 10; return base.lstat(p); } } };
+  const r = byEntry(await scanCaches(ctx), 'user-temp');
+  assert.equal(r.partial, true);
+  assert.ok(r.paths.length > 0 && r.paths.length < 150, `${r.paths.length} paths`);
+});
