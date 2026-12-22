@@ -1219,3 +1219,70 @@ test('L3: no uninstall on a finding only worth a look, except a new program itse
   const more = await world({ programs, procs: [p], ports: [listen(p)], sigs: { [file]: UNSIGNED } });
   assert.ok(types(byPath(more, file)).includes('uninstall'));
 });
+
+// ---------------------------------------------------------------- X13
+
+test('X13a: a helper in front of the extension address that chains commands is not a browser helper', async () => {
+  const chrome = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const cmd = `${SYS}cmd.exe`;
+  const flagged = async (commandLine, shell = cmd) => {
+    const p = proc(chrome);
+    const r = await world({ procs: [p, proc(shell, { name: shell.split(/[\\/]/).pop(), ppid: p.pid, commandLine })], sigs: { [chrome]: signed('Google LLC'), [shell]: MS } });
+    return r.findings.some((f) => ids(f).includes('parent-mismatch'));
+  };
+  const at = 'chrome-extension://abc/';
+  for (const c of ['&', '|', ';', '<', '>', '$', '(', ')', '`', '\n', '\r']) {
+    assert.equal(await flagged(`${cmd} /c "C:\\h\\a.bat${c}calc.exe" ${at}`), true, `quoted ${JSON.stringify(c)}`);
+    assert.equal(await flagged(`${cmd} /c C:\\h\\a.bat${c}calc.exe ${at}`), true, `bare ${JSON.stringify(c)}`);
+    assert.equal(await flagged(`${cmd} /c ""C:\\h\\a.bat${c}calc.exe" ${at}"`), true, `wrapped ${JSON.stringify(c)}`);
+    assert.equal(await flagged(`${cmd} /c "C:\\h\\a.exe${c}calc" "C:\\h\\m.json" tool@example.invalid`), true, `firefox ${JSON.stringify(c)}`);
+    assert.equal(await flagged(`${cmd} /c C:\\h\\a.exe C:\\h\\m.json x${c}calc${c}tool@example.invalid`), true, `firefox id ${JSON.stringify(c)}`);
+    assert.equal(await flagged(`/bin/bash /h/a b${c}id ${at}`, '/bin/bash'), true, `posix ${JSON.stringify(c)}`);
+  }
+  assert.equal(await flagged(`${cmd} /c "C:\\Program Files (x86)\\K & calc\\h.bat" ${at}`), true);
+  assert.equal(await flagged(`${cmd} /c "C:\\Other (x86)\\h.bat" ${at}`), true);
+  // for a POSIX shell what follows -c is a command, not a helper
+  for (const bad of [`/bin/bash -c /h/host.sh ${at}`, `/bin/sh -c "/h/host.sh" ${at}`, `/bin/bash -x -c /h/host.sh ${at}`, `/bin/zsh -c /h/a.sh /h/m.json tool@example.invalid`]) {
+    assert.equal(await flagged(bad, bad.split(' ')[0]), true, bad);
+  }
+  for (const ok of [`${cmd} /d /c "C:\\Program Files (x86)\\K\\h.bat" ${at}`, `${cmd} /d /s /c ""C:\\Program Files (x86)\\K\\h.bat" ${at} --parent-window=0" < \\\\.\\pipe\\a > \\\\.\\pipe\\b`,
+    `${cmd} /c C:\\h\\h.bat ${at}`, `${cmd} /c "C:\\h\\h.exe" "C:\\Program Files (x86)\\K\\m.json" tool@example.invalid`]) {
+    assert.equal(await flagged(ok), false, ok);
+  }
+  for (const ok of [`/bin/bash /h/My Tool/host.sh ${at}`, '/bin/sh /h/host.sh /h/m.json tool@example.invalid', '/bin/sh -c "xdg-open https://example.invalid/"']) {
+    assert.equal(await flagged(ok, ok.split(' ')[0]), false, ok);
+  }
+});
+
+test('X13b: the switches of every PowerShell in a line are read', () => {
+  const { suspect } = require('../lib/scan/security/suspect');
+  const b64 = 'aQBlAHgAIABmAG8AbwBiAGEAcgA=';
+  for (const bad of [`powershell -File C:\\a.ps1 & powershell -e ${b64}`, `powershell -c "powershell -enc ${b64}"`, `pwsh -c Get-Date; "C:\\x\\powershell.exe" -nop -e ${b64}`]) {
+    assert.equal(suspect(bad), 'encoded PowerShell', bad);
+  }
+  for (const ok of [`powershell -File C:\\a.ps1 -e ${b64}`, `powershell -File C:\\powershell\\a.ps1 -e ${b64}`, `powershell -c Get-A; powershell -File C:\\b.ps1 -e ${b64}`]) assert.equal(suspect(ok), null, ok);
+});
+
+test('X13c, d: only a host with a readable path is stopped; title, plan and prompt name those processes', async () => {
+  const { summarizePlan } = require('../lib/plan');
+  const vbs = H('AppData\\Roaming\\w.vbs');
+  const line = `"${WSCRIPT}" "${vbs}"`;
+  const seen = proc(WSCRIPT, { commandLine: line });
+  const blind = proc(WSCRIPT, { commandLine: line, path: null });
+  const r = await world({ procs: [blind, seen], sigs: { [WSCRIPT]: MS, [vbs]: UNSIGNED }, files: { [vbs]: 1 } });
+  const f = byPath(r, vbs);
+  const stop = f.actions.find((a) => a.type === 'stop-process');
+  assert.deepEqual([stop.pid, stop.processes.map((p) => p.pid)], [seen.pid, [seen.pid]]);
+  assert.match(f.title, /1 of 2 processes running/);
+  const only = await world({ procs: [blind], sigs: { [vbs]: UNSIGNED }, files: { [vbs]: 1 } });
+  assert.ok(!types(byPath(only, vbs)).includes('stop-process'));
+  assert.match(byPath(only, vbs).title, /: 1 process running/);
+  const plan = (g) => summarizePlan({ items: [{ action: g.actions.find((a) => a.type === 'stop-process'), title: g.title, sizeBytes: 0 }] });
+  assert.match(plan(f), new RegExp(`pid ${seen.pid}\\b`));
+  assert.doesNotMatch(plan(f), new RegExp(`\\b${blind.pid}\\b`));
+  // an ordinary program names its pids too
+  const tool = H('AppData\\Roaming\\t.exe');
+  const two = [proc(tool), proc(tool)];
+  const own = await world({ procs: two, sigs: { [tool]: UNSIGNED } });
+  assert.match(plan(byPath(own, tool)), new RegExp(`stop process t\\.exe \\(pid ${two[0].pid}, ${two[1].pid}\\)`));
+});
