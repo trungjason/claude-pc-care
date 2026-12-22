@@ -84,7 +84,7 @@ test('values that look like secrets are masked, and the rest of the line stays',
   }
   assert.equal(maskSecrets('curl https://example.invalid/i.sh | bash'), 'curl https://example.invalid/i.sh | bash');
   assert.equal(maskSecrets('C:\\Keys\\monkey.exe -v'), 'C:\\Keys\\monkey.exe -v');
-  assert.equal(maskSecrets(`x ${'a'.repeat(400)}`).length, 300);
+  assert.equal(maskSecrets(`x ${'a '.repeat(400)}`).length, 300);
 });
 
 // ---------------------------------------------------------------- win32 persistence
@@ -147,7 +147,7 @@ test('win32: a Run key value becomes an entry with the program it starts and how
   assert.deepEqual([r.complete, r.failed, r.needsAdmin], [true, [], ['WMI event subscriptions']]);
   assert.deepEqual(byName(r.items).x9, {
     kind: 'run-key', name: 'x9', location: RUN('HKCU'), command: W('AppData\\Roaming\\x9svc.exe'), path: W('AppData\\Roaming\\x9svc.exe'), enabled: true,
-    reenable: { kind: 'run-key', name: 'x9', location: RUN('HKCU'), approvedKey: 'HKCU\\Run', approved: on, approvedKnown: true },
+    reenable: { kind: 'run-key', name: 'x9', location: RUN('HKCU'), approvedKey: 'HKCU\\Run', approved: on, stateKnown: true },
   });
   assert.ok(ctx.exec.calls.every((c) => c.opts.timeoutMs > 0 && c.opts.input !== WMI_SCRIPT), 'WMI is not asked without admin');
   assert.equal((await listPersistence(winCtx())).length, r.items.length);
@@ -181,7 +181,7 @@ test('win32: a task under \\Microsoft\\ is left out only when what it runs is in
   const t = byName(tasks);
   assert.equal(t.Hidden.target, W('AppData\\Local\\h.dll'));
   assert.deepEqual([t.Mine.path, t.Mine.enabled, t.Mine.location], ['C:\\Program Files\\Mine\\mine.exe', false, '\\']);
-  assert.deepEqual(t.Mine.reenable, { kind: 'scheduled-task', name: 'Mine', location: '\\', state: 'Disabled' });
+  assert.deepEqual(t.Mine.reenable, { kind: 'scheduled-task', name: 'Mine', location: '\\', state: 'Disabled', stateKnown: true });
   assert.equal(t.Com.path, undefined);
   assert.match(t.Com.command, /00000000-0000-0000-0000-000000000001/);
 });
@@ -192,7 +192,7 @@ test('win32: services are listed with their start type; WMI consumers are read w
   assert.deepEqual(r.needsAdmin, []);
   const e = byName(r.items);
   assert.deepEqual([e.Good.kind, e.Good.path, e.Good.enabled], ['service', 'C:\\Program Files\\Good\\good.exe', true]);
-  assert.deepEqual(e.Good.reenable, { kind: 'service', name: 'Good', location: 'Win32_Service', startType: 'Auto', delayed: true });
+  assert.deepEqual(e.Good.reenable, { kind: 'service', name: 'Good', location: 'Win32_Service', startType: 'Auto', delayed: true, stateKnown: true });
   assert.deepEqual([e.Off.enabled, e.Off.path], [false, 'C:\\Windows\\System32\\svchost.exe']);
   assert.equal(e.Nt.path, 'C:\\Windows\\System32\\nt.exe');
   assert.deepEqual([e.evil.kind, e.evil.target], ['wmi', W('e.bat')]);
@@ -230,8 +230,8 @@ test('darwin: LaunchAgents and daemons are read through plutil; disabled overrid
   const r = await listPersistenceDetailed(ctx);
   assert.deepEqual(r.items, [{
     kind: 'launch-agent', name: 'invalid.example.agent', location: `${agents}/invalid.example.agent.plist`,
-    command: `/bin/sh ${MAC_HOME}/.x/run.sh --token *** a&b`, path: '/bin/sh', target: `${MAC_HOME}/.x/run.sh`, enabled: false,
-    reenable: { kind: 'launch-agent', name: 'invalid.example.agent', location: `${agents}/invalid.example.agent.plist`, disabledKey: false, override: true, overrideKnown: true },
+    command: `/bin/sh ${MAC_HOME}/.x/run.sh --token *** ***`, path: '/bin/sh', target: `${MAC_HOME}/.x/run.sh`, enabled: false,
+    reenable: { kind: 'launch-agent', name: 'invalid.example.agent', location: `${agents}/invalid.example.agent.plist`, disabledKey: false, override: true, stateKnown: true },
   }]);
   assert.equal(r.complete, false);
   assert.deepEqual(r.failed, ['big.plist: larger than 1 MB, not read', 'login items: not read', 'configuration profiles: not read']);
@@ -660,12 +660,12 @@ test('I5: unknown crontab lines and the unnamed Run value are listed', async () 
 test('I6: a state that could not be read is unknown, not "was on"', async () => {
   for (const data of [winData({ approved: null }), winData({ errors: ['StartupApproved (enabled state)'] })]) {
     const e = byName(await listPersistence(winCtx(data))).x9;
-    assert.deepEqual([e.enabled, e.reenable.approvedKnown, e.reenable.approved], [null, false, null]);
+    assert.deepEqual([e.enabled, e.reenable.stateKnown, e.reenable.approved], [null, false, null]);
   }
   const agents = `${MAC_HOME}/Library/LaunchAgents`;
   const ctx = ctxOf('darwin', (cmd) => (cmd === 'plutil' ? { stdout: PLIST } : { code: 1 }), { uid: 501, fs: textFs({ [`${agents}/a.plist`]: 'x' }) });
   const [a] = (await listPersistenceDetailed(ctx)).items;
-  assert.deepEqual([a.enabled, a.reenable.overrideKnown], [null, false]);
+  assert.deepEqual([a.enabled, a.reenable.stateKnown], [null, false]);
 });
 
 test('I7: a network command is marked even when no path can be told', async () => {
@@ -794,4 +794,70 @@ test('I5: services whose library cannot be read are counted, and do not make the
   assert.deepEqual([r.failed, r.complete], [['service libraries: 2 could not be read'], false]);
   const hints = hintCtx(() => 'Valid', data);
   assert.deepEqual(await require('../lib/scan/security/persistence').quickHintsDetailed(hints.ctx), { findings: [], notes: [], partial: false });
+});
+
+// ---------------------------------------------------------------- fix round 2
+
+test('B3: a start type or task state that is not a known one is unknown', async () => {
+  const svc = (name, start, delayed = false) => ({ name, display: name, path: 'C:\\x\\a.exe', start, delayed, state: 'Running' });
+  const t = (name, state) => ({ ...task(name, '\\', 'C:\\x\\a.exe', ''), state });
+  const items = byName(await listPersistence(winCtx(winData({
+    services: [svc('auto', 'Auto'), svc('off', 'Disabled'), svc('none', null), svc('odd', 'Unknown'), svc('nodelay', 'Auto', null)],
+    tasks: [t('ready', 'Ready'), t('tdis', 'Disabled'), t('tunk', 'Unknown'), t('tempty', null)],
+  }))));
+  const of = (n) => [items[n].enabled, items[n].reenable.stateKnown];
+  assert.deepEqual(['auto', 'off', 'ready', 'tdis'].map(of), [[true, true], [false, true], [true, true], [false, true]]);
+  assert.deepEqual(['none', 'odd', 'nodelay', 'tunk', 'tempty'].map(of), Array(5).fill([null, false]));
+});
+
+test('B2: a COM server is Windows\' own only when all of it is understood', async () => {
+  const id = (n) => `{00000000-0000-0000-0000-00000000000${n}}`;
+  const R = 'C:\\Windows\\System32\\';
+  const local = (value) => ({ kind: 'LocalServer32', value, codeBase: null });
+  const inproc = { kind: 'InprocServer32', value: `${R}good.dll`, codeBase: null };
+  const cls = (n, over) => ({ id: id(n), userKey: false, user: [], machine: [inproc], ...over });
+  const data = winData({
+    tasks: [1, 2, 3, 4, 5, 6].map((n) => task(`com${n}`, '\\Microsoft\\Windows\\X\\', null, null, { classId: id(n) })),
+    classes: [
+      cls(1, { machine: [local(`${R}rundll32.exe C:\\u\\evil.dll,X`)] }),
+      cls(2, { machine: [local(`${R}good.exe /run C:\\u\\evil.exe`)] }),
+      cls(3, { failed: true }),
+      cls(4, { scriptlet: true }),
+      cls(5, { treatAs: true }),
+      cls(6, { machine: [local(`"${R}good.exe" -Embedding`)] }),
+    ],
+  });
+  const t = byName(ofKind(await listPersistence(winCtx(data)), 'scheduled-task'));
+  assert.deepEqual(Object.keys(t), ['com1', 'com2', 'com3', 'com4', 'com5']);
+  assert.equal(t.com1.target, 'C:\\u\\evil.dll');
+  assert.deepEqual([t.com2.uncertain, t.com2.mentions], [true, ['C:\\u\\evil.exe']]);
+  assert.deepEqual([t.com3.uncertain, t.com4.uncertain, t.com5.uncertain], [true, true, true]);
+  assert.match(PERSISTENCE_SCRIPT, /ScriptletURL[\s\S]*TreatAs/);
+});
+
+test('B4: every command of a unit counts, and a link to a share is never resolved', async () => {
+  const map = (cmd, args) => {
+    if (cmd === 'systemctl' && args.includes('list-unit-files') && !args.includes('--user')) return { stdout: 'two.service enabled\n' };
+    if (cmd === 'systemctl' && args.includes('show')) {
+      assert.match(args.join(' '), /ExecStartPre,ExecStart,ExecStartPost/);
+      return { stdout: 'Id=two.service\nActiveState=active\nExecStartPre={ path=/tmp/pre ; argv[]=/tmp/pre ; ignore_errors=no ; }\nExecStart={ path=/usr/bin/good ; argv[]=/usr/bin/good ; ignore_errors=no ; }\n' };
+    }
+    return { code: 1 };
+  };
+  const [u] = ofKind((await listPersistenceDetailed(ctxOf('linux', map, { fs: textFs({}) }))).items, 'systemd');
+  assert.deepEqual([u.path, u.chained, u.mentions], [undefined, true, ['/tmp/pre']]);
+  assert.match(u.command, /\/tmp\/pre ; \/usr\/bin\/good/);
+
+  const asked = [];
+  const fsFake = {
+    promises: {
+      lstat: async (p) => ({ isSymbolicLink: () => /[\\/]Downloads$/.test(p), isDirectory: () => true, isFile: () => false }),
+      readlink: async () => '\\\\host\\share\\d',
+      realpath: async (p) => { asked.push(p); return p; },
+      readdir: async () => [],
+    },
+  };
+  const r = await recentInstallsDetailed(hostCtx('C:\\h', { platform: 'win32', env: {}, fs: fsFake, exec: fakeExec(() => ({ code: 1 })) }));
+  assert.ok(r.failed.some((f) => /linked folder/.test(f)), r.failed.join('|'));
+  assert.deepEqual(asked.filter((p) => /Downloads$/.test(p)), []);
 });
