@@ -47,7 +47,7 @@ const FILES = {
   'C:\\hiberfil.sys': { size: 100 * MB, mtimeMs: OLD },
 };
 
-const QUIET = ['programs', 'caches', 'leftovers', 'downloads', 'buildOutput', 'duplicates', 'largeFiles', 'docker', 'system'];
+const QUIET = ['programs', 'caches', 'leftovers', 'downloads', 'buildOutput', 'duplicates', 'largeFiles', 'docker', 'system', 'hints'];
 // Every scanner replaced by hand-made results, so the assembly rules are tested on their own.
 const only = (results) => Object.fromEntries(QUIET.map((k) => [k, async () => ({ findings: [], ...(results[k] || {}) })]));
 

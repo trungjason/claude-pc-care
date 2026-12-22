@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>invalid.example.agent</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>SECRET</key>
+		<string>not-kept</string>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>{HOME}/.x/run.sh</string>
+		<string>--token</string>
+		<string>abc123def</string>
+		<string>a&amp;b</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

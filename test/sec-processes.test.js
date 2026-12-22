@@ -687,4 +687,6 @@ test('Q0f: codesign prints the identifier the signer chose first; a signer count
   const r = await signatureOf(['/a/good', '/a/forged', '/a/twice', '/a/none'], ctx);
   assert.deepEqual(r.get('/a/good'), { status: 'valid', signer: 'Developer ID Application: Example (TEAM000000)' });
   for (const f of ['/a/forged', '/a/twice', '/a/none']) assert.deepEqual(r.get(f), { status: 'unknown', reason: 'no-verdict' }, f);
+  const headless = ctxOf('darwin', codesign({ '/a/x': { show: show(['Format=Mach-O thin', AUTH]), verify: {} } }));
+  assert.equal((await signatureOf(['/a/x'], headless)).get('/a/x').status, 'unknown');
 });
