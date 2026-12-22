@@ -66,7 +66,7 @@ function mk(platform, { files = {}, fsOpts = {}, extras, exec, scope, isAdmin = 
 
 // Windows exec: the registry, UserAssist and running-process queries are told apart by their script.
 // registry rows travel in the {rows, errors, missing} envelope the script prints.
-function winExec({ registry = [], userAssist = [], running = [], fsutil = 'DisableLastAccess = 1  (User Managed, Disabled)', errors = 0, missing = 0, raw = {}, fail = {}, store = null, services = null } = {}) {
+function winExec({ registry = [], userAssist = [], running = ['C:\\Windows\\System32\\svchost.exe'], fsutil = 'DisableLastAccess = 1  (User Managed, Disabled)', errors = 0, missing = 0, raw = {}, fail = {}, store = null, services = null } = {}) {
   return fakeExec((cmd, args, opts) => {
     if (cmd === 'powershell.exe') {
       const s = String(opts.input);
@@ -1190,7 +1190,7 @@ test('win32 (R-e): hidden registry rows, Store packages, service executables and
 });
 
 test('win32 (R-e): a failing Store, services or running query makes matchComplete false and leaves complete (scanPrograms) alone', async () => {
-  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: [], errors: 0 } };
+  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: ['C:\\Windows\\System32\\svc.exe'], errors: 0 } };
   const cases = [
     [{ ...good, store: null }, 'store'], // the query throws
     [{ ...good, services: null }, 'services'],
@@ -1262,4 +1262,37 @@ test('win32 (R-e): a service registered by its short (8.3) name is matched by it
   ctx.fs = { ...base, promises: { ...base.promises, realpath: async (q) => (q === short ? long : q) } };
   const d = await listProgramsDetailed(ctx);
   assert.deepEqual(d.matchOnly.filter((m) => m.source === 'service').flatMap((m) => m.executables), [short, long]);
+});
+
+// ---------------------------------------------------------------- fix round 2
+
+test('win32 (R2-b): an empty Store, services or running list is a failed query, not "nothing there"', async () => {
+  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: ['C:\\Windows\\System32\\svc.exe'], errors: 0 } };
+  for (const [o, label] of [
+    [{ ...good, store: { names: [], errors: 0 } }, 'store'],
+    [{ ...good, services: { paths: [], errors: 0 } }, 'services'],
+    [{ ...good, running: [] }, 'running'],
+    [{ ...good, running: [''] }, 'running'],
+    [{ ...good, raw: { running: '{"errors":1}' } }, 'running'],
+  ]) {
+    const { ctx } = mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), ...o }) });
+    const d = await listProgramsDetailed(ctx);
+    assert.deepEqual(d.matchFailed, [label], JSON.stringify(o));
+    assert.equal(d.matchComplete, false);
+    assert.equal(d.complete, true);
+  }
+});
+
+test('win32 (R2-b): the Store, services and running scripts report their own errors (missing cmdlet, failed query) instead of hiding them', () => {
+  for (const script of [STORE_SCRIPT, SERVICES_SCRIPT, RUNNING_SCRIPT]) {
+    assert.match(script, /^try \{ .+ -ErrorAction Stop.+\} catch \{ .*errors.*\}$|^try \{ .+ \} catch \{ .*errors.*\}$/m);
+  }
+  assert.match(STORE_SCRIPT, /Get-AppxPackage -ErrorAction Stop/);
+  assert.match(RUNNING_SCRIPT, /Get-CimInstance .*-ErrorAction Stop/);
+});
+
+test('serviceExe (F7): the NT \\??\\ prefix is stripped, and a driver behind it keeps its path', () => {
+  assert.equal(serviceExe('\\??\\C:\\ProgramData\\Drv Co\\d.sys'), 'C:\\ProgramData\\Drv Co\\d.sys');
+  assert.equal(serviceExe('"\\??\\C:\\Tools\\svc.exe" -x'), 'C:\\Tools\\svc.exe');
+  assert.equal(serviceExe('\\??\\C:\\Tools\\svc.exe -x'), 'C:\\Tools\\svc.exe');
 });

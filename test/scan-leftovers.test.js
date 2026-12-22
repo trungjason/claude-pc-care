@@ -424,7 +424,7 @@ test('names that reduce to nothing comparable (symbols, emoji) are never flagged
 
 // ---------------------------------------------------------------- fix round 1: programs the registry list leaves out (R-e)
 
-const PS_WIN = ({ registry = [], store, services, running = [] } = {}) => fakeExec((cmd, args, opts) => {
+const PS_WIN = ({ registry = [], store, services, running = ['C:\\Windows\\System32\\svchost.exe'] } = {}) => fakeExec((cmd, args, opts) => {
   if (cmd !== 'powershell.exe') throw new Error(`unexpected ${cmd}`);
   const s = String(opts.input);
   if (s.includes('Get-AppxPackage')) {
@@ -463,8 +463,8 @@ test('win32 (R-e): hidden registry rows, Store packages and service executables 
 
 test('win32 (R-e): when the Store or the services query fails, leftovers treat the list as incomplete and offer nothing', async () => {
   const registry = [regRow({ name: 'Visible Tool', installLocation: 'C:\\Program Files\\Visible Tool' })];
-  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: [], errors: 0 } };
-  for (const bad of [{ ...good, store: undefined }, { ...good, services: undefined }, { ...good, store: { names: [], errors: 2 } }, { ...good, services: { paths: [], errors: 1 } }]) {
+  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: ['C:\\Windows\\System32\\svc.exe'], errors: 0 } };
+  for (const bad of [{ ...good, store: undefined }, { ...good, services: undefined }, { ...good, store: { names: [], errors: 2 } }, { ...good, services: { paths: [], errors: 1 } }, { ...good, store: { names: [], errors: 0 } }, { ...good, services: { paths: [], errors: 0 } }, { ...good, running: [] }]) {
     const { ctx, logs } = mk('win32', { files: OLD_APP });
     ctx.exec = PS_WIN({ registry, ...bad });
     const d = await scanLeftoversDetailed(ctx);
@@ -505,4 +505,36 @@ test('darwin: information-only leftovers respect the run scope', async () => {
   const programs = [prog('Foo Studio', { bundleId: 'com.contoso.foo' })];
   assert.equal((await scanLeftovers(mk('darwin', { files }).ctx, { complete: true, programs })).length, 1);
   assert.deepEqual(await scanLeftovers(mk('darwin', { files, scope: ['/Volumes/Other'] }).ctx, { complete: true, programs }), []);
+});
+
+// ---------------------------------------------------------------- fix round 2
+
+test('win32 (R2-b): a Store query that printed an empty list does not make a Store app\'s folder a leftover', async () => {
+  const registry = [regRow({ name: 'Visible Tool', installLocation: 'C:\\Program Files\\Visible Tool' })];
+  const { ctx } = mk('win32', { files: { 'C:\\ProgramData\\Spotify\\a.bin': file(100) } });
+  ctx.exec = PS_WIN({ registry, store: { names: [], errors: 0 }, services: { paths: ['C:\\Windows\\System32\\svc.exe'], errors: 0 } });
+  const d = await scanLeftoversDetailed(ctx);
+  assert.deepEqual(d.findings, []);
+  assert.equal(d.complete, false);
+  assert.ok(d.notes.some((n) => /store/.test(n)));
+});
+
+test('win32 (F7): a service ImagePath that cannot be parsed still counts for the folder it names, never as nothing', async () => {
+  const registry = [regRow({ name: 'Visible Tool', installLocation: 'C:\\Program Files\\Visible Tool' })];
+  const files = {};
+  for (const n of ['Odd Co', 'Var Co', 'Slash Co', 'Drv Co', 'Deep Co\\sub', 'OldApp', 'Slas']) files[`C:\\ProgramData\\${n}\\a.bin`] = file(100);
+  const services = {
+    errors: 0,
+    paths: [
+      'C:\\ProgramData\\Odd Co\\run.cmd /c',
+      '%ProgramData%\\Var Co\\x.bat',
+      'cmd /c "C:/ProgramData/Slash Co/y.bat"',
+      '\\??\\C:\\ProgramData\\Drv Co\\d.sys',
+      'rundll32 C:\\ProgramData\\Deep Co\\sub\\z.dll,Start',
+    ],
+  };
+  const { ctx } = mk('win32', { files });
+  ctx.exec = PS_WIN({ registry, store: { names: ['A.B'], errors: 0 }, services });
+  const found = await scanLeftovers(ctx);
+  assert.deepEqual(found.map((f) => f.paths[0]).sort(), ['C:\\ProgramData\\OldApp', 'C:\\ProgramData\\Slas']);
 });
