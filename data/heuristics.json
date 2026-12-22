@@ -187,9 +187,9 @@
     "linux": ["/tmp", "/var/tmp", "/dev/shm"]
   },
   "neverInstallDirs": {
-    "win32": ["~", "~/AppData", "~/AppData/Local", "~/AppData/LocalLow", "~/AppData/Roaming", "%APPDATA%", "%LOCALAPPDATA%", "%ProgramData%", "%PUBLIC%", "%ProgramFiles%", "%ProgramFiles(x86)%", "%ProgramW6432%", "%SystemRoot%"],
-    "darwin": ["~", "/Applications", "/Library", "/usr", "/usr/local", "/opt"],
-    "linux": ["~", "/usr", "/usr/local", "/opt"]
+    "win32": ["~", "~/AppData", "~/AppData/Local", "~/AppData/LocalLow", "~/AppData/Roaming", "%APPDATA%", "%LOCALAPPDATA%", "%ProgramData%", "%PUBLIC%", "%ProgramFiles%", "%ProgramFiles(x86)%", "%ProgramW6432%", "%SystemRoot%", "%ProgramFiles%/Common Files", "%ProgramFiles(x86)%/Common Files", "%ProgramW6432%/Common Files", "~/.."],
+    "darwin": ["~", "~/..", "/Users", "/Applications", "/Library", "/usr", "/usr/local", "/opt"],
+    "linux": ["~", "~/..", "/home", "/usr", "/usr/local", "/opt"]
   },
   "dropDirs": {
     "win32": [
@@ -278,7 +278,8 @@
     "discoveryPorts": [1900, 3702, 5353, 5355]
   },
   "scriptHosts": ["wscript", "cscript", "mshta", "powershell", "pwsh"],
-  "hostSignedKinds": ["vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "ps1"],
+  "alwaysHostedKinds": ["vbs", "vbe", "wsf", "wsh", "hta"],
+  "hostSignedKinds": ["js", "jse", "ps1", "vbs", "vbe", "wsf", "wsh", "hta"],
   "packageSignedDirs": {
     "win32": ["%ProgramFiles%/WindowsApps"]
   },
