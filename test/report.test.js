@@ -55,7 +55,7 @@ test('renderDisk: empty tiers are skipped, needs-admin and partial lines appear'
   assert.match(out, /^C:\\, D:\\ scan: 1\.0 GB reclaimable/);
   assert.ok(!/CHECK FIRST|YOUR CALL|HANDS OFF/.test(out));
   assert.match(out, /Needs admin:\n {3}- Windows Update cleanup\n {3}- Prefetch/);
-  assert.ok(out.endsWith('(partial: time budget reached)'));
+  assert.equal(out.split('\n')[1], 'Not everything was checked:');
 });
 
 test('renderDisk: nothing found', () => {

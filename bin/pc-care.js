@@ -9,7 +9,10 @@ Commands:
   run start|end|status    Open, close or inspect a session's run
   quarantine list|purge   Show quarantined batches, or permanently empty them
   restore <run-id> [ids]  Put quarantined items back
+  scan disk               Scan the run's scope for space to reclaim (--budget-s <seconds>)
+  report [--json]         Print the last scan again
   plan approve|show       Approve findings into the run's plan, or show it
+                          (by id, <id>@<action>, tier:<tier> or severity:<sev>)
   act                     Run the approved plan
   --version               Print the pc-care version
 `;
@@ -19,6 +22,8 @@ const COMMANDS = {
   run: require('../lib/cli/run'),
   quarantine: require('../lib/cli/quarantine'),
   restore: require('../lib/cli/restore'),
+  scan: require('../lib/cli/scan'),
+  report: require('../lib/cli/report'),
   plan: require('../lib/cli/plan'),
   act: require('../lib/cli/act'),
   hook: require('../lib/cli/hook'), // internal PreToolUse entry point; deliberately not in USAGE
