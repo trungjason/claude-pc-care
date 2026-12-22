@@ -5,9 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { listProcesses, listProcessesDetailed, PROCESS_SCRIPT } = require('../lib/scan/security/processes');
+const { listProcesses, listProcessesDetailed, signProcesses, PROCESS_SCRIPT } = require('../lib/scan/security/processes');
 const { listPorts, listPortsDetailed, PORT_SCRIPT, isPublicBind, isLoopback } = require('../lib/scan/security/ports');
-const { signatureOf, subjectName, SIGNATURE_SCRIPT } = require('../lib/signature');
+const { signatureOf, signatureOfDetailed, subjectName, SIGNATURE_SCRIPT } = require('../lib/signature');
 const exec = require('../lib/exec');
 const { fakeExec } = require('./helpers/fake-exec');
 
@@ -93,10 +93,19 @@ const PS = {
   darwin: 'ps -ax -ww -o pid=,ppid=,user=,lstart=,args=',
   linux: 'ps -ax -ww -o pid=,ppid=,user:32=,lstart=,args=',
   comm: 'ps -ax -ww -o pid=,comm=',
+  txt: 'lsof -n -P -a -d txt -Fpn',
 };
+// the executable is the first text file of each process; libraries follow
+const TXT = [
+  'p1', 'n/sbin/launchd', 'n/usr/lib/dyld',
+  'p321', 'n/Applications/My Editor.app/Contents/MacOS/My Editor',
+  'p500', 'n/usr/local/bin/tool',
+  'p900', 'n/usr/local/bin/late', '',
+].join('\n');
 const posixProcs = (platform, dir, home, extra) => ctxOf(platform, {
   [PS[platform]]: { stdout: fixture(dir, 'processes.txt', home) },
   [PS.comm]: { stdout: fixture(dir, 'processes-comm.txt') },
+  ...(platform === 'darwin' ? { [PS.txt]: { stdout: TXT } } : {}),
 }, extra);
 
 test('darwin processes: spaces in args and in the executable path survive, dates read in a C locale', async () => {
@@ -111,7 +120,8 @@ test('darwin processes: spaces in args and in the executable path survive, dates
   assert.equal(r.items[2].commandLine, 'helper --flag="x y"');
   assert.equal(r.items[2].ppid, 321); // same second still counts
   assert.equal(r.items[3].ppid, null);
-  for (const c of ctx.exec.calls) assert.deepEqual(c.opts.env, { LC_ALL: '', LC_TIME: 'C' });
+  for (const c of ctx.exec.calls.filter((x) => x.cmd === 'ps')) assert.deepEqual(c.opts.env, { LC_ALL: '', LC_TIME: 'C' });
+  assert.equal(r.unreadable, 1);
 });
 
 test('linux processes: the path comes from /proc, a deleted binary is flagged, a denied one counted', async () => {
@@ -128,8 +138,69 @@ test('posix processes: a line that cannot be read, or a failed name query, is no
   const lines = fixture('linux', 'processes.txt', LINUX_HOME);
   const odd = await listProcessesDetailed(ctxOf('linux', { [PS.linux]: { stdout: `${lines}garbage\n` }, [PS.comm]: { stdout: fixture('linux', 'processes-comm.txt') } }, { fs: linkFs({}) }));
   assert.deepEqual([odd.items.length, odd.complete], [4, false]);
-  const noNames = await listProcessesDetailed(ctxOf('darwin', { [PS.darwin]: { stdout: fixture('macos', 'processes.txt', MAC_HOME) }, [PS.comm]: { code: 1 } }));
+  const noNames = await listProcessesDetailed(ctxOf('darwin', { [PS.darwin]: { stdout: fixture('macos', 'processes.txt', MAC_HOME) }, [PS.comm]: { code: 1 }, [PS.txt]: { stdout: TXT } }));
   assert.deepEqual([noNames.items.length, noNames.complete], [5, false]);
+});
+
+const darwinMap = (over) => ({
+  [PS.darwin]: { stdout: fixture('macos', 'processes.txt', MAC_HOME) }, [PS.comm]: { stdout: fixture('macos', 'processes-comm.txt') }, [PS.txt]: { stdout: TXT }, ...over,
+});
+
+test('darwin processes: the path is the kernel\'s, never the name a process gave itself', async () => {
+  const r = await listProcessesDetailed(ctxOf('darwin', darwinMap({
+    [PS.comm]: { stdout: fixture('macos', 'processes-comm.txt').replace('/usr/local/bin/tool', '/usr/sbin/cupsd') },
+    [PS.txt]: { code: 1, stdout: TXT.replace('/usr/local/bin/tool', '/private/tmp/payload') },
+  })));
+  const p = r.items.find((x) => x.pid === 500);
+  assert.deepEqual([p.path, p.name], ['/private/tmp/payload', 'cupsd']);
+  assert.equal(r.complete, true);
+  const ctx = ctxOf('darwin', darwinMap());
+  await listProcessesDetailed(ctx);
+  assert.deepEqual(ctx.exec.calls.find((c) => c.cmd === 'lsof').opts.env, { LC_ALL: '', LC_CTYPE: 'UTF-8' });
+});
+
+test('darwin processes: a path lsof could not print plainly, or did not give, is unreadable', async () => {
+  const r = await listProcessesDetailed(ctxOf('darwin', darwinMap({ [PS.txt]: { stdout: 'p1\nn/a/new\\nline\np321\nn/a/ctl^Ax\np500\nnrelative\n' } })));
+  assert.deepEqual([r.items.map((x) => x.path), r.unreadable], [[null, null, null, null, null], 5]);
+});
+
+test('darwin processes: a failed or partly failed path query, or a pid without a name, is incomplete', async () => {
+  const run = (over) => listProcessesDetailed(ctxOf('darwin', darwinMap(over)));
+  for (const bad of [{ code: -1, timedOut: true }, { code: 1, stdout: '' }, { code: 1, stdout: TXT, stderr: 'lsof: cannot read\n' }]) {
+    const r = await run({ [PS.txt]: bad });
+    assert.deepEqual([r.items.length, r.complete], [5, false], JSON.stringify(bad));
+    assert.match(r.failed.join(), /lsof/);
+  }
+  const short = fixture('macos', 'processes-comm.txt').replace(/^ *(400|900) .*\n/gm, '');
+  const r = await run({ [PS.comm]: { stdout: short } });
+  assert.deepEqual([r.complete, r.failed], [false, ['ps names: 2 processes missing']]);
+  // our own helpers come and go between the two calls
+  const own = fixture('macos', 'processes.txt', MAC_HOME) + `  999 ${process.pid} alice Sun Dec 20 11:00:01 2026 ps -ax\n`;
+  assert.equal((await run({ [PS.darwin]: { stdout: own } })).complete, true);
+});
+
+test('win32 processes: a path that does not end in the process name is flagged', async () => {
+  const rows = [
+    ['a.exe', 'C:\\Apps\\A.EXE'], ['dot.exe.', 'C:\\Apps\\dot.exe'], ['space.exe ', 'C:\\Apps\\space.exe'],
+    ['b.exe', '\\\\?\\C:\\Apps\\b.exe'], ['c.exe', 'C:\\Apps\\other.exe'], ['System', null],
+  ].map(([Name, ExecutablePath], i) => ({ ProcessId: i + 10, Name, ExecutablePath }));
+  const { items } = await listProcessesDetailed(ctxOf('win32', { [PS_KEY]: { stdout: JSON.stringify(rows) } }));
+  assert.deepEqual(items.map((p) => p.pathMismatch), [undefined, true, true, true, true, undefined]);
+});
+
+test('signProcesses: a mismatched, deleted or missing path is never judged as signed', async () => {
+  const proc = (pid, p, extra) => ({ pid, path: p, ...extra });
+  const ctx = ctxOf('win32', sigExec(() => ({ s: 'Valid', cert: true, subject: 'CN=Example' })));
+  const r = await signProcesses([
+    proc(1, winPath(1)), proc(2, winPath(1), { pathMismatch: true }), proc(3, winPath(2), { pathMismatch: true }), proc(4, null), proc(5, winPath(3), { deleted: true }),
+  ], ctx);
+  assert.deepEqual(r.items.map((p) => [p.pid, p.signature.status, p.signature.reason]), [
+    [1, 'valid', undefined], [2, 'unknown', 'path-mismatch'], [3, 'unknown', 'path-mismatch'], [4, 'unknown', 'no-path'], [5, 'unknown', 'deleted'],
+  ]);
+  assert.deepEqual([r.complete, r.failed], [true, []]);
+  assert.deepEqual(sentPaths(ctx.exec.calls[0]), [winPath(1)]);
+  const down = await signProcesses([proc(1, winPath(1))], ctxOf('win32', () => ({ code: -1, timedOut: true })));
+  assert.deepEqual([down.items[0].signature.status, down.complete, down.failed.length], ['unknown', false, 1]);
 });
 
 // ---------------------------------------------------------------- ports
@@ -166,6 +237,16 @@ test('a failed or empty port query is a failure; one half failing keeps the othe
   }
   const header = await listPortsDetailed(ctxOf('linux', { 'ss -tunap': { stdout: 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n' } }));
   assert.equal(header.complete, false);
+});
+
+test('ports: a half-answered query is not a complete list', async () => {
+  const udpOnly = await listPortsDetailed(winPorts('{"tcp":[],"udp":[{"la":"::","lp":2,"pid":3}]}'));
+  assert.deepEqual([udpOnly.items.length, udpOnly.complete, udpOnly.failed], [1, false, ['tcp: nothing returned']]);
+  const stdout = fixture('macos', 'ports.txt');
+  const noisy = await listPortsDetailed(ctxOf('darwin', { 'lsof -nP -iTCP -iUDP': { code: 1, stdout, stderr: 'lsof: cannot read\n' } }));
+  assert.deepEqual([noisy.items.length, noisy.complete], [6, false]);
+  const warned = await listPortsDetailed(ctxOf('darwin', { 'lsof -nP -iTCP -iUDP': { code: 0, stdout, stderr: 'lsof: WARNING\n' } }));
+  assert.equal(warned.complete, true);
 });
 
 test('linux ports: pid from users:(...), one row per process, a hidden owner is unknown', async () => {
@@ -235,21 +316,31 @@ test('win32 signatures: 50 paths are one call, the paths travel as data and neve
   assert.deepEqual([r.size, r.get(ODD[1])], [50, { status: 'unsigned' }]);
 });
 
-test('win32 signatures: only Valid is valid', async () => {
-  const table = {
-    Valid: 'valid', HashMismatch: 'invalid', NotTrusted: 'invalid', NotSigned: 'unsigned', UnknownError: 'unknown',
-    NotSupportedFileFormat: 'unknown', Incompatible: 'unknown', Error: 'unknown', valid: 'unknown', constructor: 'unknown',
-  };
-  const names = Object.keys(table);
-  const list = names.map((_, i) => winPath(i));
-  const r = await signatureOf(list, ctxOf('win32', sigExec((p) => ({ s: names[list.indexOf(p)] }))));
-  assert.deepEqual(list.map((p) => r.get(p).status), Object.values(table));
+test('win32 signatures: only Valid is valid, and every unknown has a reason', async () => {
+  const table = [
+    ['Valid', 'valid'], ['HashMismatch', 'invalid'], ['NotTrusted', 'invalid'], ['NotSigned', 'unsigned'], ['UnknownError', 'unknown', 'no-certificate'],
+    ['NotSupportedFileFormat', 'unknown', 'no-verdict'], ['Incompatible', 'unknown', 'no-verdict'], ['Error', 'unknown', 'check-failed'],
+    ['valid', 'unknown', 'no-verdict'], ['constructor', 'unknown', 'no-verdict'], ['Network', 'unknown', 'network'], ['NoDrive', 'unknown', 'no-drive'],
+  ];
+  const list = table.map((_, i) => winPath(i));
+  const r = await signatureOf(list, ctxOf('win32', sigExec((p) => ({ s: table[list.indexOf(p)][0] }))));
+  assert.deepEqual(list.map((p) => [r.get(p).status, r.get(p).reason]), table.map(([, status, reason]) => [status, reason]));
+});
+
+test('win32 signatures: UnknownError with a certificate is untrusted, never unknown or valid', async () => {
+  const subject = 'CN=Microsoft Corporation';
+  const r = await signatureOf([winPath(1), winPath(2)], ctxOf('win32', sigExec((p) => (p === winPath(1)
+    ? { s: 'UnknownError', cert: true, subject, issuer: subject }
+    : { s: 'UnknownError', cert: false, subject: '' }))));
+  assert.deepEqual(r.get(winPath(1)), { status: 'untrusted', signer: 'Microsoft Corporation', issuer: 'Microsoft Corporation' });
+  assert.deepEqual(r.get(winPath(2)), { status: 'unknown', reason: 'no-certificate' });
+  assert.match(SIGNATURE_SCRIPT, /cert = \$null -ne \$c/);
 });
 
 test('win32 signatures: the signer is the subject CN, with the issuer kept', async () => {
   const r = await signatureOf([winPath(1), winPath(2)], ctxOf('win32', sigExec((p) => (p === winPath(1)
-    ? { s: 'Valid', subject: 'CN="Example, Inc.", O="Example, Inc.", C=US', issuer: 'CN=Example Code CA, C=US' }
-    : { s: 'NotTrusted', subject: 'CN=Microsoft Corporation', issuer: 'CN=Microsoft Corporation' }))));
+    ? { s: 'Valid', cert: true, subject: 'CN="Example, Inc.", O="Example, Inc.", C=US', issuer: 'CN=Example Code CA, C=US' }
+    : { s: 'NotTrusted', cert: true, subject: 'CN=Microsoft Corporation', issuer: 'CN=Microsoft Corporation' }))));
   assert.deepEqual(r.get(winPath(1)), { status: 'valid', signer: 'Example, Inc.', issuer: 'Example Code CA' });
   assert.equal(r.get(winPath(2)).status, 'invalid'); // a familiar name does not make it trusted
 });
@@ -286,7 +377,8 @@ test('signatures: large lists are split, a failed batch or a missing answer is u
 test('signatures: a bad or cut answer, a relative path and a repeat are all handled', async () => {
   for (const bad of BAD_ANSWERS) {
     const r = await signatureOf([winPath(1)], ctxOf('win32', () => (typeof bad === 'function' ? bad() : bad)));
-    assert.deepEqual(r.get(winPath(1)), { status: 'unknown' }, JSON.stringify(bad));
+    assert.equal(r.get(winPath(1)).status, 'unknown', JSON.stringify(bad));
+    assert.ok(r.get(winPath(1)).reason, JSON.stringify(bad));
   }
   const ctx = ctxOf('win32', sigExec(() => ({ s: 'Valid' })));
   const r = await signatureOf([winPath(1), winPath(1), 'app.exe', null, ''], ctx);
@@ -295,18 +387,60 @@ test('signatures: a bad or cut answer, a relative path and a repeat are all hand
   assert.deepEqual(sentPaths(ctx.exec.calls[0]), [winPath(1)]);
 });
 
+const unchecked = async (platform, list, reason) => {
+  const ctx = ctxOf(platform, () => { throw new Error('no tool may run'); });
+  const r = await signatureOfDetailed(list, ctx);
+  for (const p of list) assert.deepEqual(r.map.get(p), { status: 'unknown', reason }, JSON.stringify(p));
+  assert.deepEqual([ctx.exec.calls.length, r.complete, r.failed], [0, true, []]);
+};
+
+test('win32 signatures: a name Windows would silently change is never looked up', async () => {
+  await unchecked('win32', ['C:\\Apps\\a.exe.', 'C:\\Apps\\a.exe ', 'C:\\Apps\\sys.\\b.exe', 'C:/Apps/sys /b.exe', '\\\\?\\C:\\Apps\\dot.exe.', 'C:\\Apps\\...\\b.exe'], 'path-form');
+  const ctx = ctxOf('win32', sigExec(() => ({ s: 'Valid' })));
+  const fine = ['C:\\Apps\\.\\a.exe', 'C:\\Apps\\..\\b.exe', 'C:\\.dir\\c.exe', '\\\\?\\C:\\Apps\\d.exe'];
+  const r = await signatureOf(fine, ctx);
+  assert.deepEqual(sentPaths(ctx.exec.calls[0]), fine);
+  assert.equal(r.get(fine[0]).status, 'valid');
+});
+
+test('win32 signatures: a network or device path is refused before anything touches it', async () => {
+  await unchecked('win32', ['\\\\host\\share\\a.exe', '//host/share/a.exe', '\\/host\\a.exe', '\\\\?\\UNC\\host\\share\\a.exe', '\\\\.\\pipe\\a', '\\\\?\\GLOBALROOT\\a.exe'], 'network');
+  assert.match(SIGNATURE_SCRIPT, /DriveInfo[\s\S]*Get-AuthenticodeSignature/);
+});
+
+test('signatures: a path with control characters is unknown on every platform', async () => {
+  for (const [platform, root] of [['win32', 'C:\\a\\'], ['darwin', '/a/'], ['linux', '/a/']]) {
+    await unchecked(platform, ['x\nAuthority=Apple Root CA', 'x\r', 'x\t', 'x\u0001', 'x\u007f', 'x\u0085'].map((n) => root + n), 'control-characters');
+  }
+});
+
+test('signatures: the detailed result says which checks did not run', async () => {
+  const ok = await signatureOfDetailed([winPath(1)], ctxOf('win32', sigExec(() => ({ s: 'Valid' }))));
+  assert.deepEqual([ok.complete, ok.failed], [true, []]);
+  const late = await signatureOfDetailed([winPath(1), winPath(2)], ctxOf('win32', () => ({ code: -1, timedOut: true })));
+  assert.deepEqual([late.complete, late.failed], [false, ['Get-AuthenticodeSignature: timed out (2 files)']]);
+  const short = await signatureOfDetailed([winPath(1), winPath(2)], ctxOf('win32', sigExec((p) => (p === winPath(1) ? { s: 'Valid' } : undefined))));
+  assert.deepEqual([short.complete, short.failed], [false, ['Get-AuthenticodeSignature: no answer (1 files)']]);
+  const mac = await signatureOfDetailed(['/a'], ctxOf('darwin', () => ({ code: -1, timedOut: true })));
+  assert.deepEqual([mac.complete, mac.failed], [false, ['codesign: did not finish (1 files)']]);
+  const none = await signatureOfDetailed(['/a'], ctxOf('linux', () => ({ code: -1, error: 'ENOENT' }), { fs: realFs({}) }));
+  assert.deepEqual([none.complete, none.failed], [false, ['no package manager']]);
+  const broken = await signatureOfDetailed(['/a'], ctxOf('linux', () => ({ code: 2, stderr: 'error' }), { fs: realFs({}) }));
+  assert.deepEqual([broken.complete, broken.failed], [false, ['dpkg: exit 2 (1 files)']]);
+  assert.equal((await signatureOfDetailed(['/a'], ctxOf('aix', {}))).complete, false);
+});
+
 const codesign = (answers) => (cmd, args) => {
-  const file = args[args.length - 1];
-  const a = answers[file] || {};
-  const which = cmd === 'spctl' ? 'spctl' : args.includes('--verify') ? 'verify' : 'show';
-  return a[which] || { code: 1, stderr: 'No such file or directory' };
+  const a = answers[args[args.length - 1]] || {};
+  const which = args.includes('-R=notarized') ? 'notarized' : args.includes('--verify') ? 'verify' : 'show';
+  return (cmd === 'codesign' && a[which]) || { code: 1, stderr: 'No such file or directory' };
 };
 const SHOWN = { stderr: 'Executable=/x\nAuthority=Developer ID Application: Example (TEAM000000)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\n' };
 
 test('darwin signatures: valid needs a passing verification against an Apple anchor', async () => {
   const ctx = ctxOf('darwin', codesign({
-    '/a/good': { show: SHOWN, verify: {}, spctl: { stderr: '/a/good: accepted\nsource=Notarized Developer ID\n' } },
-    '/a/tool': { show: SHOWN, verify: {}, spctl: { code: 3, stderr: '/a/tool: rejected (the code is valid but does not seem to be an app)\n' } },
+    '/a/good': { show: SHOWN, verify: {}, notarized: {} },
+    '/a/tool': { show: SHOWN, verify: {}, notarized: { code: 3, stderr: 'test-requirement: code failed to satisfy specified code requirement(s)' } },
     '/a/changed': { show: SHOWN, verify: { code: 1, stderr: '/a/changed: invalid signature (code or signature have been modified)' } },
     '/a/selfmade': { show: { stderr: 'Authority=Apple\n' }, verify: { code: 3, stderr: 'test-requirement: code failed to satisfy specified code requirement(s)' } },
     '/a/adhoc': { show: { stderr: 'Signature=adhoc\n' } },
@@ -320,8 +454,21 @@ test('darwin signatures: valid needs a passing verification against an Apple anc
   assert.deepEqual([...r.values()].slice(2).map((v) => v.status), ['invalid', 'invalid', 'unsigned', 'unsigned', 'unknown', 'unknown']);
   const verify = ctx.exec.calls.find((c) => c.args.includes('--verify'));
   assert.ok(verify.args.includes('-R=anchor apple generic'));
-  for (const c of ctx.exec.calls) assert.ok(c.opts.timeoutMs > 0);
+  // spctl and --check-notarization may ask Apple's servers
+  for (const c of ctx.exec.calls) assert.ok(c.cmd === 'codesign' && !c.args.includes('--check-notarization') && c.opts.timeoutMs > 0);
 });
+
+// realpath: what each path resolves to; unlisted paths are their own, except /bin/*, which is not there
+const realFs = (links) => ({
+  promises: {
+    realpath: async (p) => {
+      const to = Object.hasOwn(links, p) ? links[p] : p.startsWith('/bin/') ? null : p;
+      if (to === null) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      return to;
+    },
+  },
+});
+const absent = { code: -1, error: 'ENOENT' };
 
 test('linux signatures: a package-owned file is valid, everything else unknown', async () => {
   const dpkg = {
@@ -330,25 +477,33 @@ test('linux signatures: a package-owned file is valid, everything else unknown',
     stderr: 'dpkg-query: no path found matching pattern /tmp/x\n',
   };
   const list = ['/usr/bin/ls', '/usr/bin/node', '/usr/share/shared', '/tmp/x', '/tmp/[s]h*'];
-  const ctx = ctxOf('linux', (cmd) => (cmd === 'dpkg' ? dpkg : { code: -1, error: 'ENOENT' }));
+  const ctx = ctxOf('linux', (cmd) => (cmd === 'dpkg' ? dpkg : absent), { fs: realFs({ '/bin/ls': '/usr/bin/ls' }) });
   const r = await signatureOf(list, ctx);
-  assert.deepEqual(list.map((p) => r.get(p)), [
-    { status: 'valid', signer: 'package:coreutils' }, { status: 'valid', signer: 'package:nodejs' }, { status: 'valid', signer: 'package:pkg-a' },
-    { status: 'unknown' }, { status: 'unknown' },
+  assert.deepEqual(list.map((p) => [r.get(p).status, r.get(p).signer || r.get(p).reason]), [
+    ['valid', 'package:coreutils'], ['valid', 'package:nodejs'], ['valid', 'package:pkg-a'], ['unknown', 'not-packaged'], ['unknown', 'not-packaged'],
   ]);
   assert.equal(ctx.exec.calls.length, 1);
   assert.equal(ctx.exec.calls[0].args[0], '-S');
   assert.ok(!ctx.exec.calls[0].args.some((a) => /[*?[\\]/.test(a))); // dpkg reads those as patterns
+  assert.deepEqual(ctx.exec.calls[0].opts.env, { LC_ALL: 'C' });
 
   const rpm = ctxOf('linux', (cmd, args) => {
-    if (cmd === 'dpkg') return { code: -1, error: 'ENOENT' };
+    if (cmd === 'dpkg') return absent;
     return args.at(-1) === '/usr/bin/ls' ? { stdout: 'coreutils\n' } : { code: 1, stdout: `file ${args.at(-1)} is not owned by any package\n` };
-  });
-  const r2 = await signatureOf(['/usr/bin/ls', '/tmp/x'], rpm);
-  assert.deepEqual([r2.get('/usr/bin/ls'), r2.get('/tmp/x')], [{ status: 'valid', signer: 'package:coreutils' }, { status: 'unknown' }]);
+  }, { fs: realFs({}) });
+  const r2 = await signatureOfDetailed(['/usr/bin/ls', '/tmp/x'], rpm);
+  assert.deepEqual([r2.map.get('/usr/bin/ls'), r2.map.get('/tmp/x').status, r2.complete], [{ status: 'valid', signer: 'package:coreutils' }, 'unknown', true]);
+  for (const c of rpm.exec.calls) assert.deepEqual(c.opts.env, { LC_ALL: 'C' });
+});
 
-  const none = ctxOf('linux', () => ({ code: -1, error: 'ENOENT' }));
-  assert.equal((await signatureOf(['/usr/bin/ls'], none)).get('/usr/bin/ls').status, 'unknown');
+test('linux signatures: a package is credited only for the file the path really is', async () => {
+  const owns = { stdout: 'coreutils: /bin/ls\nbash: /usr/bin/bash\n' };
+  // a different file in /usr/bin than in /bin, a link pointing elsewhere, and a path that does not resolve
+  const links = { '/bin/ls': '/bin/ls', '/usr/bin/bash': '/tmp/evil', '/usr/bin/gone': null, '/home/alice/sh': '/usr/bin/dash' };
+  const ctx = ctxOf('linux', (cmd) => (cmd === 'dpkg' ? { ...owns, stdout: `${owns.stdout}dash: /usr/bin/dash\n` } : absent), { fs: realFs(links) });
+  const r = await signatureOf(['/usr/bin/ls', '/usr/bin/bash', '/usr/bin/gone', '/home/alice/sh'], ctx);
+  assert.deepEqual([...r.values()].map((v) => v.status), ['unknown', 'unknown', 'unknown', 'valid']);
+  assert.ok(ctx.exec.calls[0].args.includes('/tmp/evil'));
 });
 
 test('win32 signatures, real host: a catalog-signed system file is valid under any file name', { skip: process.platform !== 'win32' }, async (t) => {
@@ -363,4 +518,34 @@ test('win32 signatures, real host: a catalog-signed system file is valid under a
   const r = await signatureOf([system, odd, text, missing], { platform: 'win32', env: process.env, exec });
   assert.deepEqual([system, odd, text, missing].map((p) => r.get(p).status), ['valid', 'valid', 'unsigned', 'unknown']);
   assert.match(r.get(system).signer, /^Microsoft /);
+});
+
+test('win32 signatures, real host: an unsigned twin of a signed file is not cleared, a missing drive is not read', { skip: process.platform !== 'win32' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-dot-'));
+  const made = [];
+  t.after(() => {
+    for (const f of made) fs.rmSync(`\\\\?\\${f}`, { force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(dir), false);
+  });
+  const signed = path.join(dir, 'a.exe');
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'notepad.exe'), signed);
+  const twins = [`${signed}.`, `${signed} `];
+  for (const f of twins) {
+    fs.writeFileSync(`\\\\?\\${f}`, 'unsigned');
+    made.push(f);
+  }
+  assert.equal(fs.readdirSync(dir).length, 3);
+  const used = (await exec.ps('[System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1) }')).stdout;
+  const free = [...'QRSTUVWXYZ'].find((l) => !used.includes(l));
+  const nowhere = `${free}:\\a.exe`;
+  const r = await signatureOf([signed, ...twins, nowhere], { platform: 'win32', env: process.env, exec });
+  assert.equal(r.get(signed).status, 'valid');
+  assert.deepEqual(twins.map((p) => r.get(p)), [{ status: 'unknown', reason: 'path-form' }, { status: 'unknown', reason: 'path-form' }]);
+  assert.deepEqual(r.get(nowhere), { status: 'unknown', reason: 'no-drive' });
+});
+
+test('linux signatures: a control character in the resolved path is not looked up either', async () => {
+  const ctx = ctxOf('linux', () => { throw new Error('no tool may run'); }, { fs: realFs({ '/a/link': '/a/x\ny' }) });
+  assert.deepEqual((await signatureOf(['/a/link'], ctx)).get('/a/link'), { status: 'unknown', reason: 'control-characters' });
 });
