@@ -1,0 +1,327 @@
+{
+  "signals": [
+    {
+      "id": "av-detection",
+      "weight": "strong",
+      "reason": "Your antivirus recorded a detection for this file",
+      "innocent": "a false positive; the antivirus lists what it did with it and lets you report a mistake",
+      "behaviour": true
+    },
+    {
+      "id": "invalid-signature",
+      "weight": "strong",
+      "reason": "Its signature does not match the file or is explicitly distrusted",
+      "innocent": "a damaged or hand-patched copy of a real program; installing it again from its maker fixes that"
+    },
+    {
+      "id": "lookalike-name",
+      "weight": "strong",
+      "reason": "Its name imitates a system program",
+      "innocent": "another program that happens to have a similar name, or a test build"
+    },
+    {
+      "id": "autostart-unsigned",
+      "weight": "strong",
+      "reason": "It starts by itself and has no signature (both come from the same missing signature)",
+      "innocent": "a small or open-source tool you installed that runs in the background"
+    },
+    {
+      "id": "hosts-redirect",
+      "weight": "strong",
+      "reason": "The hosts file sends a well-known or security site somewhere else",
+      "innocent": "an ad or telemetry blocker, a company or developer setup that you know about"
+    },
+    {
+      "id": "parent-mismatch",
+      "weight": "strong",
+      "reason": "A document program or browser started a command shell or script host",
+      "innocent": "an add-in, macro or helper that you or your company set up",
+      "behaviour": true
+    },
+    {
+      "id": "unsigned",
+      "weight": "weak",
+      "reason": "Its file has no signature",
+      "innocent": "common for open-source tools, small utilities and programs you built yourself"
+    },
+    {
+      "id": "untrusted-signature",
+      "weight": "weak",
+      "reason": "It is signed with a certificate Windows doesn't trust (expired or self-made)",
+      "innocent": "an old program, or a tool signed by its own developer or your company"
+    },
+    {
+      "id": "user-writable-location",
+      "weight": "weak",
+      "reason": "It runs from a folder that any program can write to (AppData, Temp, Downloads or a shared folder)",
+      "innocent": "many programs install themselves for one user there, without administrator rights (browsers, chat and meeting apps, editors)",
+      "strongWith": "autostart-unsigned"
+    },
+    {
+      "id": "public-listener-unknown",
+      "weight": "weak",
+      "reason": "It accepts connections from the network and no trusted signature says who made it",
+      "innocent": "a development server or a sharing feature you started yourself; a firewall may already block it"
+    },
+    {
+      "id": "recent-unrecognized",
+      "weight": "weak",
+      "reason": "It arrived in the last 30 days and nothing says who made it",
+      "innocent": "something you installed or built recently"
+    },
+    {
+      "id": "extension-broad-permissions",
+      "weight": "weak",
+      "reason": "The extension can read or change what you do on many sites, or talk to programs on this computer",
+      "innocent": "ad blockers, password managers and developer tools need this to work"
+    },
+    {
+      "id": "shell-rc-download",
+      "weight": "weak",
+      "reason": "A shell start-up file downloads or decodes something each time a shell starts",
+      "innocent": "a tool's own set-up line that you added on purpose"
+    },
+    {
+      "id": "path-mismatch",
+      "weight": "weak",
+      "reason": "The file name does not match the running program, so the file could not be checked",
+      "innocent": "an unusual but valid way of starting a program"
+    },
+    {
+      "id": "changed-after-start",
+      "weight": "weak",
+      "reason": "The file on disk changed after the program started, so its signature says nothing about what is running",
+      "innocent": "an update in the background that takes effect at the next start",
+      "behaviour": true
+    }
+  ],
+  "suppress": {
+    "signers": [
+      "Microsoft Windows",
+      "Microsoft Corporation",
+      "Apple Inc.",
+      "Software Signing",
+      "package:*"
+    ],
+    "dirs": {
+      "win32": [
+        "%ProgramData%/Microsoft/Windows Defender"
+      ],
+      "darwin": [
+        "/Library/Apple"
+      ],
+      "linux": []
+    }
+  },
+  "vendors": [
+    "Google LLC",
+    "Mozilla Corporation",
+    "Brave Software, Inc.",
+    "Apple Inc.",
+    "Intel Corporation",
+    "NVIDIA Corporation",
+    "Advanced Micro Devices, Inc."
+  ],
+  "lookalikes": [
+    "svchost.exe",
+    "explorer.exe",
+    "lsass.exe",
+    "csrss.exe",
+    "winlogon.exe",
+    "services.exe",
+    "smss.exe",
+    "dllhost.exe",
+    "rundll32.exe",
+    "conhost.exe",
+    "taskhostw.exe",
+    "launchd",
+    "kernel_task",
+    "systemd"
+  ],
+  "knownNames": [
+    "sihost",
+    "taskhost",
+    "taskhostex",
+    "iexplore",
+    "explore",
+    "explorer64",
+    "xplorer2",
+    "service",
+    "devices",
+    "ssms",
+    "sms",
+    "lsm",
+    "rundll",
+    "system",
+    "launch"
+  ],
+  "dropDirs": {
+    "win32": [
+      "~/AppData",
+      "~/Downloads",
+      "%APPDATA%",
+      "%LOCALAPPDATA%",
+      "%TEMP%",
+      "%ProgramData%",
+      "%PUBLIC%",
+      "%SystemRoot%/Temp"
+    ],
+    "darwin": [
+      "/tmp",
+      "/private/tmp",
+      "/var/tmp",
+      "~/Downloads",
+      "/Users/Shared"
+    ],
+    "linux": [
+      "/tmp",
+      "/var/tmp",
+      "/dev/shm",
+      "~/Downloads"
+    ]
+  },
+  "installDirs": {
+    "win32": [
+      "%LOCALAPPDATA%/Programs",
+      "%LOCALAPPDATA%/Microsoft/WinGet",
+      "%LOCALAPPDATA%/Microsoft/WindowsApps",
+      "%LOCALAPPDATA%/nvm",
+      "%APPDATA%/nvm",
+      "%APPDATA%/npm"
+    ],
+    "darwin": [],
+    "linux": []
+  },
+  "signedKinds": {
+    "win32": [
+      "exe",
+      "dll",
+      "scr",
+      "com",
+      "cpl",
+      "ocx",
+      "sys",
+      "msi",
+      "efi",
+      "vbs",
+      "vbe",
+      "js",
+      "jse",
+      "wsf",
+      "wsh",
+      "hta"
+    ],
+    "neverDarwin": [
+      "sh",
+      "bash",
+      "zsh",
+      "command",
+      "py",
+      "pl",
+      "rb",
+      "js",
+      "jar",
+      "txt",
+      "json",
+      "plist"
+    ]
+  },
+  "scriptKinds": [
+    "bat",
+    "cmd",
+    "ps1",
+    "py",
+    "pyw",
+    "sh",
+    "jar",
+    "rb",
+    "pl"
+  ],
+  "udpNotServices": {
+    "ephemeralFrom": { "win32": 49152, "darwin": 49152, "linux": 32768 },
+    "discoveryPorts": [1900, 3702, 5353, 5355]
+  },
+  "packageSignedDirs": {
+    "win32": ["%ProgramFiles%/WindowsApps"]
+  },
+  "parents": {
+    "names": [
+      "winword",
+      "excel",
+      "powerpnt",
+      "outlook",
+      "onenote",
+      "msaccess",
+      "mspub",
+      "chrome",
+      "msedge",
+      "firefox",
+      "brave",
+      "opera",
+      "safari",
+      "iexplore",
+      "acrord32",
+      "acrobat",
+      "foxitpdfreader",
+      "foxitreader",
+      "sumatrapdf"
+    ],
+    "children": [
+      "powershell",
+      "pwsh",
+      "cmd",
+      "wscript",
+      "cscript",
+      "mshta",
+      "bash",
+      "sh"
+    ],
+    "expected": [
+      "chrome-extension://",
+      "moz-extension://",
+      "chrome.nativeMessaging",
+      "xdg-open",
+      "xdg-settings",
+      "xdg-mime"
+    ]
+  },
+  "broadPermissions": [
+    "<all_urls>",
+    "*://*/*",
+    "http://*/*",
+    "https://*/*",
+    "webRequestBlocking",
+    "nativeMessaging",
+    "debugger"
+  ],
+  "commonDomains": [
+    "google.com",
+    "youtube.com",
+    "gmail.com",
+    "microsoft.com",
+    "live.com",
+    "office.com",
+    "office365.com",
+    "microsoftonline.com",
+    "outlook.com",
+    "apple.com",
+    "icloud.com",
+    "facebook.com",
+    "instagram.com",
+    "whatsapp.com",
+    "amazon.com",
+    "paypal.com",
+    "netflix.com",
+    "github.com",
+    "linkedin.com",
+    "twitter.com",
+    "x.com",
+    "yahoo.com",
+    "bing.com",
+    "duckduckgo.com",
+    "dropbox.com",
+    "steampowered.com",
+    "binance.com",
+    "coinbase.com"
+  ]
+}

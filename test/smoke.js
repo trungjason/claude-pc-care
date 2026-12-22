@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { main } = require('../bin/pc-care');
-const { validate, TIERS } = require('../lib/findings');
+const { validate, TIERS, SEVERITIES } = require('../lib/findings');
 const { isSensitive } = require('../lib/protect');
 const { failedOutright } = require('../lib/scan/disk');
 
@@ -60,6 +60,30 @@ async function command(env, argv) {
   return io;
 }
 
+// The security scan, without the antivirus scan: counts only. -> problems.
+async function securitySmoke(env) {
+  const started = Date.now();
+  const id = /run (\S+) started/.exec((await command(env, ['run', 'start', '--session', SESSION, '--skill', 'security-scan', '--scope', path.parse(os.homedir()).root])).out.join(''))[1];
+  try {
+    await command(env, ['scan', 'security', '--session', SESSION]);
+    const doc = JSON.parse(fs.readFileSync(path.join(env.PC_CARE_HOME, 'runs', id, 'findings.json'), 'utf8'));
+    const invalid = doc.findings.map(validate).filter((errors) => errors.length > 0);
+    const signals = {};
+    for (const s of doc.findings.flatMap((f) => f.evidence.signals)) signals[s] = (signals[s] || 0) + 1;
+    process.stdout.write([
+      `security findings: ${doc.findings.length} (${SEVERITIES.map((s) => `${s} ${doc.findings.filter((f) => f.severity === s).length}`).join(', ')})`,
+      `signs: ${Object.entries(signals).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'}`,
+      `security needs admin: ${doc.needsAdmin.length}`,
+      `security notes: ${doc.notes.length}`,
+      `security partial: ${doc.partial ? 'yes' : 'no'}`,
+      `security seconds: ${Math.round((Date.now() - started) / 1000)}`,
+    ].join('\n') + '\n');
+    return invalid.length > 0 ? [`${invalid.length} invalid security findings: ${[...new Set(invalid.flat())].join('; ')}`] : [];
+  } finally {
+    await command(env, ['run', 'end', '--session', SESSION]);
+  }
+}
+
 async function smoke() {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-care-smoke-'));
   const env = { ...process.env, PC_CARE_HOME: data };
@@ -84,6 +108,7 @@ async function smoke() {
     } finally {
       await command(env, ['run', 'end', '--session', SESSION]);
     }
+    problems = problems.concat(await securitySmoke(env));
   } finally {
     fs.rmSync(data, { recursive: true, force: true });
   }
