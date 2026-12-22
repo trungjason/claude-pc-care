@@ -199,14 +199,14 @@ test('a root that is a file: sizeOf returns its size, walk visits it once', asyn
   assert.equal(seen[0].path, f);
   assert.equal(seen[0].isFile, true);
   assert.equal(seen[0].size, 42);
-  assert.deepEqual(w, { partial: false, skippedDirs: 0 });
+  assert.deepEqual(w, { partial: false, skippedDirs: 0, skippedFiles: 0 });
 });
 
 test('a missing root counts as one skipped dir and does not throw', async (t) => {
   const root = tmpTree(t);
   const gone = path.join(root, 'nope');
   assert.deepEqual(await sizeOf(gone, { fs }), { bytes: 0, files: 0, newestMtimeMs: 0, skippedDirs: 1, partial: false });
-  assert.deepEqual(await walk(gone, { fs }, () => {}), { partial: false, skippedDirs: 1 });
+  assert.deepEqual(await walk(gone, { fs }, () => {}), { partial: false, skippedDirs: 1, skippedFiles: 0 });
 });
 
 test('walk visits entries with the documented shape; returning skip does not descend', async (t) => {
@@ -219,7 +219,7 @@ test('walk visits entries with the documented shape; returning skip does not des
     seen.set(e.name, e);
     if (e.name === 'skipme') return 'skip';
   });
-  assert.deepEqual(w, { partial: false, skippedDirs: 0 });
+  assert.deepEqual(w, { partial: false, skippedDirs: 0, skippedFiles: 0 });
   assert.deepEqual([...seen.keys()].sort(), ['enter', 'f.bin', 'inner2.bin', 'skipme']);
   const f = seen.get('f.bin');
   assert.deepEqual(Object.keys(f).sort(), ['isDir', 'isFile', 'isLink', 'mtimeMs', 'name', 'path', 'size']);
@@ -353,4 +353,26 @@ test('a very deep tree is sized correctly (virtual fs, 1500 levels, smoke check)
   assert.equal(r.bytes, 8);
   assert.equal(r.files, 1);
   assert.equal(r.partial, false);
+});
+
+test('a file that cannot be stat-ed is counted as skippedFiles; one that vanished is not', async (t) => {
+  const root = tmpTree(t);
+  put(root, 'a.bin', 1);
+  put(root, 'locked.bin', 2);
+  put(root, 'gone.bin', 3);
+  const stub = {
+    ...fs,
+    promises: {
+      ...fs.promises,
+      lstat: async (p, ...rest) => {
+        const code = path.basename(p) === 'locked.bin' ? 'EPERM' : path.basename(p) === 'gone.bin' ? 'ENOENT' : null;
+        if (code) throw Object.assign(new Error(code), { code });
+        return fs.promises.lstat(p, ...rest);
+      },
+    },
+  };
+  const seen = [];
+  const r = await walk(root, { fs: stub }, (e) => { seen.push(e.name); });
+  assert.deepEqual(seen, ['a.bin']);
+  assert.deepEqual(r, { partial: false, skippedDirs: 0, skippedFiles: 1 });
 });

@@ -538,3 +538,23 @@ test('win32 (F7): a service ImagePath that cannot be parsed still counts for the
   const found = await scanLeftovers(ctx);
   assert.deepEqual(found.map((f) => f.paths[0]).sort(), ['C:\\ProgramData\\OldApp', 'C:\\ProgramData\\Slas']);
 });
+
+// ---------------------------------------------------------------- fix round 3
+
+test('win32 (R3-c): every service command line is matched as text, so what a general host is started with is in use', async () => {
+  const registry = [regRow({ name: 'Visible Tool', installLocation: 'C:\\Program Files\\Visible Tool' })];
+  const files = {};
+  for (const n of ['Jar', 'Classes', 'Def', 'Quoted Co', 'OldApp']) files[`C:\\ProgramData\\${n}\\a.bin`] = file(100);
+  const services = {
+    errors: 0,
+    paths: [
+      'C:\\Java\\bin\\java.exe -jar C:\\ProgramData\\Jar\\x.jar',
+      'C:\\Java\\bin\\java.exe -cp C:\\ProgramData\\Classes;C:\\other Main',
+      'C:\\Java\\bin\\java.exe -Dhome=%ProgramData%\\Def Main',
+      '"C:\\Java\\bin\\java.exe" -jar "C:/ProgramData/Quoted Co/y.jar"',
+    ],
+  };
+  const { ctx } = mk('win32', { files });
+  ctx.exec = PS_WIN({ registry, store: { names: ['A.B'], errors: 0 }, services });
+  assert.deepEqual((await scanLeftovers(ctx)).map((f) => f.paths[0]), ['C:\\ProgramData\\OldApp']);
+});

@@ -1344,17 +1344,18 @@ for (const platform of ['win32', 'darwin', 'linux']) {
     assert.deepEqual(await treeFiles(world(files)), [at('keep/ok.bin')]);
   });
 
-  test(`R2-c (F3, ${platform}): Cargo.toml marks a project, a lockfile counts in any case, and Resources/App is in use`, async () => {
+  test(`R2-c/R3-a (${platform}): Cargo.toml marks a project, names are matched as the platform compares them, and Resources/App is in use`, async () => {
     const old = { size: 10, mtimeMs: ago(500) };
     const files = {
       [at('rs/Cargo.toml')]: old, [at('rs/target/debug/a')]: old,
       [at('js/Package.json')]: old, [at('js/Yarn.lock')]: old, [at('js/Node_Modules/d/i.js')]: old,
+      [at('plain/package.json')]: old, [at('plain/yarn.lock')]: old, [at('plain/node_modules/d/i.js')]: old,
       [at('app/Resources/App/package.json')]: old, [at('app/Resources/App/yarn.lock')]: old, [at('app/Resources/App/node_modules/d/i.js')]: old,
     };
     const dirMtimes = {};
-    for (const d of ['rs', 'rs/target', 'rs/target/debug', 'js', 'js/Node_Modules', 'js/Node_Modules/d']) dirMtimes[at(d)] = ago(500);
+    for (const d of ['rs', 'rs/target', 'rs/target/debug', 'js', 'js/Node_Modules', 'js/Node_Modules/d', 'plain', 'plain/node_modules', 'plain/node_modules/d']) dirMtimes[at(d)] = ago(500);
     const found = await scanBuildOutput(world(files, { fsOpts: { dirMtimes } }));
-    assert.deepEqual(found.map((f) => f.evidence.project).sort(), [at('js'), at('rs')]);
+    assert.deepEqual(found.map((f) => f.evidence.project).sort(), platform === 'linux' ? [at('plain'), at('rs')] : [at('js'), at('plain'), at('rs')]);
   });
 }
 
@@ -1480,4 +1481,119 @@ test('R2-f: an unreadable folder, a budget that ends in the walk or in hashing, 
   const h = await scanDuplicatesDetailed(b.ctx, { minBytes: 1000 });
   assert.equal(h.partial, true);
   assert.ok(h.notes.some((n) => /time budget/.test(n)), h.notes.join('|'));
+});
+
+// ================================================================ fix round 3 (rulings R3-a, R3-b, G4)
+
+const { loadEntries } = require('../lib/scan/disk/caches');
+
+// every folder is as old as the files, unless a test says otherwise
+function agedDirs(files) {
+  const out = {};
+  for (const p of Object.keys(files)) {
+    let d = p;
+    while (d.lastIndexOf('/') > 0) { d = d.slice(0, d.lastIndexOf('/')); out[d] = ago(900); }
+  }
+  return out;
+}
+const L = '/home/alice/w';
+const O = { size: 10, mtimeMs: ago(900) };
+const NEW = { size: 10, mtimeMs: ago(1) };
+const lin = (files, platform = 'linux') => mkMem(platform, { files, scope: [platform === 'linux' ? L : '/Users/alice/w'], fsOpts: { dirMtimes: agedDirs(files) } }).ctx;
+const projectsOf = (found) => found.map((f) => f.evidence.project).sort();
+
+test('R3-a (G1): on linux a folder is build output only under its exact name: Target, Bin and Obj are the user\'s own', async () => {
+  const files = {
+    [`${L}/mvn/pom.xml`]: O, [`${L}/mvn/Target/plans.txt`]: O,
+    [`${L}/net/App.csproj`]: O, [`${L}/net/Bin/deploy.sh`]: O, [`${L}/net/OBJ/x`]: O,
+    [`${L}/rs/Cargo.toml`]: O, [`${L}/rs/Target/notes.txt`]: O,
+    [`${L}/gr/build.gradle`]: O, [`${L}/gr/.Gradle/x`]: O,
+  };
+  assert.deepEqual(await scanBuildOutput(lin(files)), []);
+  // on macOS names are compared without case, so these are the output folders
+  const mac = Object.fromEntries(Object.entries(files).map(([k, v]) => [k.replace('/home/', '/Users/'), v]));
+  assert.equal((await scanBuildOutput(lin(mac, 'darwin'))).length, 4);
+  // the exact names are still offered on linux
+  const exact = { [`${L}/mvn/pom.xml`]: O, [`${L}/mvn/target/a`]: O, [`${L}/net/App.csproj`]: O, [`${L}/net/bin/a`]: O };
+  assert.deepEqual(projectsOf(await scanBuildOutput(lin(exact))), [`${L}/mvn`, `${L}/net`]);
+});
+
+test('R3-a (G1): a differently cased folder is ordinary content: its changes count as activity of the project', async () => {
+  const base = { [`${L}/p/package.json`]: O, [`${L}/p/yarn.lock`]: O, [`${L}/p/node_modules/d/i.js`]: O, [`${L}/p/pom.xml`]: O };
+  assert.equal((await scanBuildOutput(lin({ ...base }))).length, 1);
+  for (const rel of ['Target/a.txt', 'Node_Modules/d/i.js', 'Steamapps/a.txt', 'Foo.APP/a.txt', 'sub/Node_Modules/d/i.js']) {
+    const files = { ...base, [`${L}/p/${rel}`]: NEW };
+    assert.deepEqual(await scanBuildOutput(lin(files)), [], rel);
+  }
+  // a bare repository spelt with other capitals is not walked, and still counts
+  const bare = { ...base, [`${L}/p/r/Head`]: O, [`${L}/p/r/Objects/x`]: NEW, [`${L}/p/r/Refs/y`]: O };
+  assert.deepEqual(await scanBuildOutput(lin(bare)), []);
+});
+
+test('R3-a (G1): folding case never adds an offer: a lockfile or marker counts for offering only under its own spelling on linux', async () => {
+  const lock = { [`${L}/p/package.json`]: O, [`${L}/p/Yarn.lock`]: O, [`${L}/p/node_modules/d/i.js`]: O };
+  assert.deepEqual(await scanBuildOutput(lin(lock)), []);
+  const marker = { [`${L}/p/Package.json`]: O, [`${L}/p/yarn.lock`]: O, [`${L}/p/node_modules/d/i.js`]: O, [`${L}/q/POM.XML`]: O, [`${L}/q/target/a`]: O, [`${L}/s/A.CSPROJ`]: O, [`${L}/s/bin/a`]: O };
+  assert.deepEqual(await scanBuildOutput(lin(marker)), []);
+  // it still makes a nest: a sibling package changed yesterday protects the other
+  const nest = {
+    [`${L}/m/Package.json`]: O,
+    [`${L}/m/a/package.json`]: O, [`${L}/m/a/yarn.lock`]: O, [`${L}/m/a/node_modules/d/i.js`]: O,
+    [`${L}/m/b/package.json`]: O, [`${L}/m/b/new.js`]: NEW,
+  };
+  assert.deepEqual(await scanBuildOutput(lin(nest)), []);
+});
+
+// R3-b: the recycle bin finding empties for good, so a copy there holds the other one back
+const BIN = loadEntries().filter((e) => e.emptyBin);
+const binFiles = {
+  'C:\\$Recycle.Bin\\S-1-5-21-1\\$R1.bin': { size: 7000, mtimeMs: ago(900) },
+  'C:\\$Recycle.Bin\\S-1-5-21-2\\$R2.bin': { size: 6000, mtimeMs: ago(900) },
+  'C:\\data\\twin.bin': { size: 7000, mtimeMs: ago(900) },
+  'C:\\data\\solo.bin': { size: 6000, mtimeMs: ago(900) },
+};
+const binOpts = { minBytes: 1000, entries: BIN };
+
+test('R3-b (G2): a copy in the recycle bin of a drive in scope keeps the other copy out of large files; unreadable bins are passed over in silence', async () => {
+  assert.equal(BIN.length, 1);
+  const all = mkMem('win32', { files: binFiles, env: { SystemDrive: 'C:' } });
+  const bins = (await scanCaches(all.ctx, { entries: BIN })).filter((f) => f.actions[0].type === 'empty-bin');
+  assert.equal(bins.length, 1, 'the bin is offered');
+  assert.deepEqual(await scanLargeFiles(all.ctx, binOpts), []);
+  const other = 'C:\\$Recycle.Bin\\S-1-5-21-2';
+  for (const fsOpts of [{ denied: [other] }, { lstatDenied: [`${other}\\$R2.bin`] }]) {
+    const { ctx } = mkMem('win32', { files: binFiles, env: { SystemDrive: 'C:' }, fsOpts });
+    const r = await scanLargeFilesDetailed(ctx, binOpts);
+    assert.deepEqual(paths(r.findings), ['C:\\data\\solo.bin']);
+    assert.deepEqual(r.notes, []);
+    assert.equal(r.partial, false);
+    assert.equal(r.findings[0].reasons.length, 3 + (r.findings[0].reasons.some((x) => /personal folder/.test(x)) ? 1 : 0));
+  }
+  // a scope that does not reach the bin does not look into it
+  const narrow = mkMem('win32', { files: binFiles, scope: ['C:\\data'] });
+  assert.deepEqual(paths(await scanLargeFiles(narrow.ctx, binOpts)), ['C:\\data\\solo.bin', 'C:\\data\\twin.bin']);
+});
+
+test('R3-b (G2): the Linux Trash is checked the same way, and a budget that ends while a bin is measured holds everything back', async () => {
+  const t = '/home/alice/.local/share/Trash';
+  const files = { [`${t}/files/a.bin`]: { size: 7000, mtimeMs: ago(900) }, [`${t}/files/locked/z`]: O, '/home/alice/d/twin.bin': { size: 7000, mtimeMs: ago(900) }, '/home/alice/d/solo.bin': { size: 6000, mtimeMs: ago(900) } };
+  const { ctx } = mkMem('linux', { files, scope: ['/home/alice'], fsOpts: { denied: [`${t}/files/locked`] } });
+  const r = await scanLargeFilesDetailed(ctx, binOpts);
+  assert.deepEqual(paths(r.findings), ['/home/alice/d/solo.bin']);
+  assert.deepEqual(r.notes, []);
+  let listed = false;
+  const wrap = (base) => ({ ...base, promises: { ...base.promises, opendir: async (d, ...x) => { if (/recycle/i.test(d)) listed = true; return base.promises.opendir(d, ...x); } } });
+  const cut = mkMem('win32', { files: binFiles, env: { SystemDrive: 'C:' }, wrap });
+  Object.assign(cut.ctx, { budgetMs: 1, scanStartedAt: 0, clock: () => (listed ? 1e9 : 0) });
+  const held = await scanLargeFilesDetailed(cut.ctx, binOpts);
+  assert.deepEqual(held.findings, []);
+  assert.ok(held.notes.some((n) => /held back.*time budget/i.test(n)), held.notes.join('|'));
+});
+
+test('G4: collectSizes counts a file it cannot stat as unreadable', async () => {
+  const files = { 'D:\\a\\x': 11, 'D:\\a\\y': 22 };
+  const { ctx } = mkMem('win32', { files, fsOpts: { lstatDenied: ['D:\\a\\y'] } });
+  const { sizes, ...rest } = await collectSizes(ctx, ['D:\\a']);
+  assert.deepEqual([...sizes], [11]);
+  assert.deepEqual(rest, { complete: false, timedOut: false, unreadable: 1 });
 });
