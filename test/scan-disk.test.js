@@ -639,3 +639,73 @@ test('Q0d: the smoke run fails on checks that could not be run, and names them w
   assert.equal(problem, '5 checks failed outright: caches, Leftover scan, projects, programs, cache locations');
   assert.deepEqual(smoke.problemsIn(doc(['3 cache folders could not be read, so what is inside was not checked.']), opts), []);
 });
+
+// ---------------------------------------------------------------- external queries beside the file scanners
+
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((a, b) => { resolve = a; reject = b; });
+  return { promise, resolve, reject };
+};
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function gated(keys) {
+  const gates = Object.fromEntries(keys.map((k) => [k, deferred()]));
+  const started = [];
+  const scanners = only({});
+  for (const k of keys) scanners[k] = () => { started.push(k); return gates[k].promise; };
+  return { gates, started, scanners };
+}
+
+test('docker and the startup look begin with the first file scanner; file scanners stay one after another', async () => {
+  const { gates, started, scanners } = gated(['caches', 'programs', 'docker', 'hints']);
+  const seen = [];
+  const run = scanDisk(ctxFor(), { scanners, progress: (m) => seen.push(m) });
+  await tick();
+  assert.deepEqual([...started].sort(), ['caches', 'docker', 'hints']);
+  // results arrive in the opposite order to the one they are reported in
+  gates.hints.resolve({ findings: [f('suspicious-hint', [H('h')], { id: 'hint', actions: [], tier: undefined, sizeBytes: 0 })], notes: ['from hints'] });
+  gates.docker.resolve({ findings: [f('docker', [], { id: 'dock', evidence: { location: 'C:\\d' } })], notes: ['from docker'] });
+  await tick();
+  assert.ok(!started.includes('programs'));
+  gates.caches.resolve({ findings: [], notes: ['from caches'] });
+  await tick();
+  gates.programs.resolve({ findings: [], notes: ['from programs'] });
+  const r = await run;
+  assert.deepEqual(r.notes, ['from caches', 'from programs', 'from docker', 'from hints']);
+  assert.ok(ids(r).includes('dock') && ids(r).includes('hint'));
+  assert.ok(seen.some((m) => /Docker/.test(m) && /start/.test(m)), seen.join('|'));
+  assert.ok(seen.includes('waiting for Docker to answer') === false, 'an answered query is not waited for');
+});
+
+test('a slow query is named while it is waited for, and a failed one loses nothing else', async () => {
+  const { gates, scanners } = gated(['docker', 'hints']);
+  scanners.caches = async () => ({ findings: [f('cache', [H('a')], { id: 'ok' })] });
+  const seen = [];
+  const run = scanDisk(ctxFor(), { scanners, progress: (m) => seen.push(m) });
+  for (let i = 0; i < 30; i++) await tick();
+  assert.equal(seen.at(-1), 'waiting for Docker to answer');
+  gates.docker.reject(new Error('dock broke'));
+  for (let i = 0; i < 30; i++) await tick();
+  assert.equal(seen.at(-1), 'waiting for the look at what starts automatically');
+  gates.hints.reject(new Error('hint broke'));
+  const r = await run;
+  assert.deepEqual(ids(r), ['ok']);
+  assert.equal(r.partial, true);
+  assert.ok(r.notes.includes('The check for Docker failed: dock broke'), r.notes.join('|'));
+  assert.ok(r.notes.includes('The check for suspicious autostart items failed: hint broke'), r.notes.join('|'));
+});
+
+test('nothing is left running when scanDisk ends, also when it fails', async () => {
+  const { gates, scanners } = gated(['docker', 'hints']);
+  let ended = false;
+  const run = scanDisk(ctxFor(), { scanners, progress: (m) => { if (/system/.test(m)) throw new Error('stop'); } });
+  const watched = run.then(() => { ended = true; }, () => { ended = true; });
+  for (let i = 0; i < 30; i++) await tick();
+  assert.equal(ended, false);
+  gates.docker.resolve({ findings: [] });
+  gates.hints.reject(new Error('late'));
+  await watched;
+  await assert.rejects(run, /stop/);
+});

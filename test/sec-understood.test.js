@@ -190,3 +190,27 @@ test('C6: public words and the pin and otp names', () => {
   for (const line of ['app --pin 314159', 'app --otp=314159', 'app --user-pin 314159', 'PIN=314159 app']) assert.ok(!maskSecrets(line).includes('314159'), maskSecrets(line));
   assert.equal(maskSecrets('app --ping 314159'), 'app --ping 314159');
 });
+
+// ---------------------------------------------------------------- Task 17 part 0 (H19)
+
+test('H19: shell text is cut at the first space, so the rest of it is never part of a mention', () => {
+  for (const [r, want] of [
+    [win(`${R}cmd.exe /c "C:\\x\\tool DOM\\${S}"`), ['C:\\x\\tool']],
+    [win(`${R}forfiles.exe /p C:\\x /c "C:\\x\\tool DOM\\${S}"`), ['C:\\x\\tool']],
+    [winParts(`${R}WindowsPowerShell\\v1.0\\powershell.exe`, `-Command "C:\\x\\tool DOM\\${S}"`), ['C:\\x\\tool']],
+  ]) {
+    assert.ok(!JSON.stringify(r).includes(S), JSON.stringify(r));
+    assert.deepEqual(r.mentions, want, JSON.stringify(r));
+  }
+});
+
+test('H19: a quoted argument that is one program or script file is kept whole', () => {
+  for (const file of ['C:\\Program Files (x86)\\Common Files\\evil.dll', 'C:\\P\\Notepad++\\evil.dll', 'C:\\Apps\\u\\a, b\\evil.exe']) {
+    assert.deepEqual(win(`${R}good.exe "${file}"`).mentions, [file], file);
+    assert.deepEqual(win(`${R}good.exe "/i:${file}"`).mentions, [file], file);
+  }
+  assert.deepEqual(posixLine('/usr/bin/good "/tmp/My Tools/evil.sh"').mentions, ['/tmp/My Tools/evil.sh']);
+  // two files in one argument are still two
+  assert.deepEqual(win(`${R}good.exe "${R}a.dll+C:\\u\\evil.dll"`).mentions, ['C:\\u\\evil.dll']);
+  assert.deepEqual(posixLine('/usr/bin/java -cp /usr/share/a.jar:/tmp/e.jar').mentions, ['/tmp/e.jar']);
+});

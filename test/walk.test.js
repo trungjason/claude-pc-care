@@ -376,3 +376,19 @@ test('a file that cannot be stat-ed is counted as skippedFiles; one that vanishe
   assert.deepEqual(seen, ['a.bin']);
   assert.deepEqual(r, { partial: false, skippedDirs: 0, skippedFiles: 1 });
 });
+
+test('the budget also stops the walk inside one large folder', async (t) => {
+  const root = tmpTree(t);
+  for (let i = 0; i < 600; i++) put(root, `f${i}.bin`, 1);
+  let now = 0;
+  const base = fs.promises.lstat;
+  const ctx = {
+    fs: { ...fs, promises: { ...fs.promises, lstat: async (...a) => { now += 10; return base(...a); } } },
+    clock: () => now,
+    scanStartedAt: 0,
+    budgetMs: 55,
+  };
+  const r = await sizeOf(root, ctx);
+  assert.equal(r.partial, true);
+  assert.ok(r.files > 0 && r.files < 300, `${r.files} files`);
+});
