@@ -803,7 +803,7 @@ test('a security action is approved only by its own id, and the plan and the gua
   assert.match(asked.hookSpecificOutput.permissionDecisionReason, /CompanyBackup/);
   // an uninstall says which program goes, since the title names only a file of it
   const whole = { action: { type: 'uninstall', reversible: false, name: 'Invented Suite' }, title: 'a.exe', sizeBytes: 0 };
-  assert.match(summarizePlan({ items: [whole] }), /uninstalls: Invented Suite/);
+  assert.match(summarizePlan({ items: [whole] }), /uninstall Invented Suite/);
 });
 
 // ---------------------------------------------------------------- a swapped file clears nothing (I5, K5)

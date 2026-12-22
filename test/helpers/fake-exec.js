@@ -16,7 +16,12 @@ function fakeExec(map) {
     return { code: 0, stdout: '', stderr: '', timedOut: false, ...r };
   };
   const ps = (script, opts = {}) => run('powershell.exe', PS_ARGS, { ...opts, input: script });
-  return { run, ps, calls };
+  // starting an uninstaller: recorded like any other call, as "start <file> <argument text>"
+  const start = async (file, line = '') => {
+    const { code, stdout, stderr, timedOut, ...r } = await run('start', [file, line]);
+    return { started: true, ...r };
+  };
+  return { run, ps, start, calls };
 }
 
 module.exports = { fakeExec };

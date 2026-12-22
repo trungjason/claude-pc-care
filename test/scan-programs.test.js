@@ -115,7 +115,7 @@ test('win32: registry fixture with 3 apps (one SystemComponent) lists 2 programs
   assert.equal(foo.installDate, '2024-01-01');
   assert.equal(foo.sizeBytes, 524288 * 1024); // EstimatedSize is in KB
   assert.equal(foo.source, 'registry');
-  assert.deepEqual(foo.uninstall, { kind: 'exe', command: [`${FOO_DIR}\\unins000.exe`, '/SILENT'] });
+  assert.deepEqual(foo.uninstall, { kind: 'exe', command: [`${FOO_DIR}\\unins000.exe`, '/SILENT'], argLine: '/SILENT' });
   assert.deepEqual(foo.executables, [`${FOO_DIR}\\foostudio.exe`]); // the uninstaller is not an executable of the program
   assert.equal(foo.executablesPartial, undefined);
   assert.equal(baz.installDir, 'D:\\Apps\\Baz Notes');
@@ -246,15 +246,15 @@ test('win32: uninstall strings parse without a shell, and only from allowed fold
   const G = '{11111111-2222-3333-4444-555555555555}';
   const long = `"C:\\Program Files\\A\\u.exe" ${'x'.repeat(2100)}`;
   const cases = [
-    [{ uninstallString: '"C:\\Program Files\\A B\\unins000.exe" /SILENT /DIR="C:\\Program Files\\A B"' }, { kind: 'exe', command: ['C:\\Program Files\\A B\\unins000.exe', '/SILENT', '/DIR=C:\\Program Files\\A B'] }],
-    [{ uninstallString: 'C:\\Program Files (x86)\\A B\\uninstall.exe -s' }, { kind: 'exe', command: ['C:\\Program Files (x86)\\A B\\uninstall.exe', '-s'] }],
-    [{ installLocation: 'D:\\Apps\\Own', uninstallString: '"D:\\Apps\\Own\\sub\\unins000.exe" /S' }, { kind: 'exe', command: ['D:\\Apps\\Own\\sub\\unins000.exe', '/S'] }],
-    [{ uninstallString: '"C:\\ProgramData\\Package Cache\\{abc}\\setup.exe" /uninstall' }, { kind: 'exe', command: ['C:\\ProgramData\\Package Cache\\{abc}\\setup.exe', '/uninstall'] }],
-    [{ uninstallString: `"${HOMES.win32}\\AppData\\Local\\Programs\\App\\unins000.exe" /S` }, { kind: 'exe', command: [`${HOMES.win32}\\AppData\\Local\\Programs\\App\\unins000.exe`, '/S'] }],
+    [{ uninstallString: '"C:\\Program Files\\A B\\unins000.exe" /SILENT /DIR="C:\\Program Files\\A B"' }, { kind: 'exe', command: ['C:\\Program Files\\A B\\unins000.exe', '/SILENT', '/DIR=C:\\Program Files\\A B'], argLine: '/SILENT /DIR="C:\\Program Files\\A B"' }],
+    [{ uninstallString: 'C:\\Program Files (x86)\\A B\\uninstall.exe -s' }, { kind: 'exe', command: ['C:\\Program Files (x86)\\A B\\uninstall.exe', '-s'], argLine: '-s' }],
+    [{ installLocation: 'D:\\Apps\\Own', uninstallString: '"D:\\Apps\\Own\\sub\\unins000.exe" /S' }, { kind: 'exe', command: ['D:\\Apps\\Own\\sub\\unins000.exe', '/S'], argLine: '/S' }],
+    [{ uninstallString: '"C:\\ProgramData\\Package Cache\\{abc}\\setup.exe" /uninstall' }, { kind: 'exe', command: ['C:\\ProgramData\\Package Cache\\{abc}\\setup.exe', '/uninstall'], argLine: '/uninstall' }],
+    [{ uninstallString: `"${HOMES.win32}\\AppData\\Local\\Programs\\App\\unins000.exe" /S` }, { kind: 'exe', command: [`${HOMES.win32}\\AppData\\Local\\Programs\\App\\unins000.exe`, '/S'], argLine: '/S' }],
     [{ uninstallString: `MsiExec.exe /I${G}` }, { kind: 'msi', id: G, command: ['msiexec.exe', '/x', G] }],
     [{ uninstallString: `MsiExec.exe /X${G.toLowerCase()}` }, { kind: 'msi', id: G, command: ['msiexec.exe', '/x', G] }],
     [{ key: G, windowsInstaller: 1, uninstallString: null }, { kind: 'msi', id: G, command: ['msiexec.exe', '/x', G] }],
-    [{ quietUninstallString: '"C:\\Program Files\\x\\u.exe" /S' }, { kind: 'exe', command: ['C:\\Program Files\\x\\u.exe', '/S'] }],
+    [{ quietUninstallString: '"C:\\Program Files\\x\\u.exe" /S' }, { kind: 'exe', command: ['C:\\Program Files\\x\\u.exe', '/S'], argLine: '/S' }],
     // refused: shells and code runners, system tools, anything outside the allowed folders
     [{ uninstallString: 'cmd.exe /c rd /s /q "C:\\Apps\\A"' }, undefined],
     [{ uninstallString: 'C:\\Windows\\System32\\cmd.exe /c del x' }, undefined],
@@ -523,7 +523,7 @@ test('win32 scan: a program last run 400 days ago is a yours-tier finding with t
   assert.equal(f.lastUsedSource, 'userassist');
   assert.deepEqual(f.paths, [FOO_DIR]);
   assert.equal(f.sizeBytes, 524288 * 1024);
-  assert.deepEqual(f.actions, [{ type: 'uninstall', reversible: false, kind: 'exe', command: [`${FOO_DIR}\\unins000.exe`, '/SILENT'], name: 'Foo Studio' }]);
+  assert.deepEqual(f.actions, [{ type: 'uninstall', reversible: false, kind: 'exe', command: [`${FOO_DIR}\\unins000.exe`, '/SILENT'], argLine: '/SILENT', name: 'Foo Studio' }]);
   assert.deepEqual(f.evidence, { publisher: 'Contoso Software', version: '4.2', installDate: '2024-01-01', uninstallKind: 'exe', installLocation: FOO_DIR });
   assert.ok(f.reasons.some((r) => /background/i.test(r) && /drivers, VPN, security, sync/.test(r)));
   assert.ok(f.reasons.some((r) => /cannot be undone/.test(r)));

@@ -179,7 +179,7 @@ test('a plan item that does not match its finding is refused (hand-edited plan)'
 test('an action type with no module is skipped as unsupported-action', async (t) => {
   const s = setup(t);
   const a = write(path.join(s.dir, 'a.txt'));
-  s.approve([s.finding('fu', [a], [{ type: 'uninstall', reversible: false }]), s.finding('fa', [a], [Q])], ['fu', 'fa']);
+  s.approve([s.finding('fu', [a], [{ type: 'no-such-action', reversible: false }]), s.finding('fa', [a], [Q])], ['fu', 'fa']);
   const r = await s.go();
   assert.deepEqual(r.skipped, [{ id: 'fu', reason: 'unsupported-action' }]);
   assert.deepEqual(r.done, ['fa']);

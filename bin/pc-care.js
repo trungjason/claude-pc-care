@@ -8,7 +8,8 @@ const USAGE = `Usage: pc-care <command> [options]
 Commands:
   run start|end|status    Open, close or inspect a session's run
   quarantine list|purge   Show quarantined batches, or permanently empty them
-  restore <run-id> [ids]  Put quarantined items back
+  restore <run-id> [ids]  Put quarantined items back and switch startup entries on again
+                          (what a security run took away only by its id)
   scan disk               Scan the run's scope for space to reclaim (--budget-s <seconds>)
   report [--json]         Print the last scan again
   plan approve|show       Approve findings into the run's plan, or show it
