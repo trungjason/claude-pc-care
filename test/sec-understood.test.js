@@ -121,3 +121,72 @@ test('B2: posix commands', () => {
   }
   assert.ok(!understood(posixProgram(['/usr/bin/nohup', '/tmp/evil'])));
 });
+
+// ---------------------------------------------------------------- fix round 3
+
+test('C1: a mention is one path, never the rest of a shell or script argument', () => {
+  for (const [r, want] of [
+    [posixLine(`/bin/bash -lc "/opt/login.sh bob ${S}"`), ['/opt/login.sh']],
+    [posixProgram(['/bin/bash', '-lc', `/opt/login.sh bob ${S}.sh`]), ['/opt/login.sh']],
+    [posixLine(`/bin/sh -c "/opt/tool ab/cd+${S}"`), ['/opt/tool']],
+    [win(`${R}cmd.exe /c "C:\\x\\b.bat ${S}"`), ['C:\\x\\b.bat']],
+    [win(`${R}cmd.exe /c "C:\\x\\b.bat ${S}.bat"`), ['C:\\x\\b.bat']],
+    [win(`${R}wscript.exe "C:\\x\\b.vbs ${S}"`), ['C:\\x\\b.vbs']],
+    [win(`${R}wscript.exe "C:\\x\\b.vbs ${S}.vbs"`), ['C:\\x\\b.vbs']],
+    [win(`${R}good.exe "C:\\u\\My Tools\\evil.dll"`), ['C:\\u\\My Tools\\evil.dll']],
+    [win(`${R}cmd.exe /c "C:\\x\\tool ${S}"`), ['C:\\x\\tool']],
+    [win(`${R}cmd.exe /c "C:\\x\\b.bat DOM\\${S}"`), ['C:\\x\\b.bat']],
+    [posixProgram(['/bin/bash', '-c', `/opt/tool DOM\\${S}`]), ['/opt/tool']],
+  ]) {
+    assert.ok(!JSON.stringify(r).includes(S), JSON.stringify(r));
+    assert.deepEqual(r.mentions, want, JSON.stringify(r));
+  }
+});
+
+test('C2: what only looks like name= is not shown', () => {
+  for (const b64 of ['QWxhZGRpbjpvcGVuc2VzYW1lZm9yZXZlcg', 'QWxhZGRpbg', 'aGVsbG8']) {
+    for (const line of [`agent.exe enroll ${b64}==`, `x --blob ${b64}==`, `echo ${b64}== | base64 -d`, `agent ${b64}=`, `${b64}== run`]) {
+      assert.ok(!maskSecrets(line).includes(b64), maskSecrets(line));
+    }
+    assert.ok(!maskArgs(['/usr/bin/x', `${b64}==`]).includes(b64));
+  }
+  assert.ok(!maskSecrets('app Zq9SECRETabc123=x').includes(S));
+  assert.equal(maskSecrets('FOO= app --port=80 name=1'), 'FOO= app --port=80 name=1');
+  assert.ok(!maskSecrets(`x OAUTH2_TOKEN=a ${S}`, { flat: true }).includes(S));
+});
+
+test('C3: after an assignment a quoted word is not a program', () => {
+  for (const line of [
+    `powershell -c "$p=ConvertTo-SecureString '${S}'"`, `powershell -c "$p=ConvertTo-SecureString '${S}' -AsPlainText -Force"`,
+    `powershell -c "$p=ConvertTo-SecureString ${S} -AsPlainText -Force"`, `A=1 '${S}'`, `A=1 "${S}"`,
+  ]) assert.ok(!maskSecrets(line).includes(S), maskSecrets(line));
+  assert.ok(!maskArgs(['A=1', `'${S}'`]).includes(S));
+  assert.equal(maskSecrets('A=1 /opt/x -v'), 'A=1 /opt/x -v');
+});
+
+test('C4: svchost group names are shown only for the system\'s own svchost', () => {
+  for (const line of [`C:\\u\\svchost.exe -k ${S}x`, `svchost.exe -k ${S}x`, `C:\\u\\Windows\\System32\\svchost.exe -k ${S}x`, `"C:\\u\\svchost.exe" -s ${S}x`]) {
+    assert.ok(!maskSecrets(line).includes(S), maskSecrets(line));
+  }
+  for (const line of ['%SystemRoot%\\system32\\svchost.exe -k netsvcs -s Schedule', 'C:\\WINDOWS\\SysWOW64\\svchost.exe -k imgsvc', '"C:\\Windows\\System32\\svchost.exe" -k netsvcs']) {
+    assert.equal(maskSecrets(line), line);
+  }
+});
+
+test('C5: a list in one argument is every path in it', () => {
+  for (const sep of [';', '|', '+']) {
+    const r = win(`${R}good.exe "${R}a.dll${sep}C:\\u\\evil.dll"`);
+    assert.deepEqual([r.uncertain, r.mentions], [true, ['C:\\u\\evil.dll']], sep);
+  }
+  assert.deepEqual(posixLine('/usr/bin/good --path=/usr/lib/a:/tmp/evil').mentions, ['/tmp/evil']);
+  assert.deepEqual(posixLine('/usr/bin/java -cp /usr/share/a.jar:/tmp/e.jar').mentions, ['/tmp/e.jar']);
+  for (const arg of ['$HOME/evil.sh', '~/evil.sh', '${HOME}/evil.sh']) assert.equal(posixLine(`/usr/bin/screen -dmS x ${arg}`).uncertain, true, arg);
+  assert.equal(win(`${R}good.exe $env:TEMP\\evil.dll`).uncertain, true);
+  assert.ok(understood(posixLine('/usr/bin/good /usr/lib/a:/usr/share/b')));
+});
+
+test('C6: public words and the pin and otp names', () => {
+  for (const line of ['certutil.exe -urlcache', 'x.exe /ua /updater -pipe', 'powershell -c "Set-MpPreference"', 'powershell -c "New-Object"', 'x DownloadString']) assert.equal(maskSecrets(line), line);
+  for (const line of ['app --pin 314159', 'app --otp=314159', 'app --user-pin 314159', 'PIN=314159 app']) assert.ok(!maskSecrets(line).includes('314159'), maskSecrets(line));
+  assert.equal(maskSecrets('app --ping 314159'), 'app --ping 314159');
+});

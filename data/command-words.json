@@ -8,5 +8,6 @@
 
   "path", "port", "profile", "pid", "prefetch", "pretty", "preview", "print", "progress", "project", "property", "plugin", "passive",
   "promptrestart", "policy", "persist", "parent", "product", "package", "proxy", "protocol", "priority",
-  "unattended", "usebasicparsing", "upload", "utility", "user-data-dir", "utility-sub-type"
+  "unattended", "usebasicparsing", "upload", "utility", "user-data-dir", "utility-sub-type",
+  "urlcache", "updater", "ua", "pipe", "set-mppreference", "downloadstring", "new-object"
 ]
