@@ -895,3 +895,16 @@ test('scanSystem findings have unique ids and never ask for an action, on every 
     }
   }
 });
+
+test('Q0c: an unreadable cache folder is said once with a count and makes the scan partial; a missing one is silent', async () => {
+  const temp = at('win32', 'AppData', 'Local', 'Temp');
+  const dumps = at('win32', 'AppData', 'Local', 'CrashDumps');
+  const files = { [path.win32.join(temp, 'f.tmp')]: { size: 9, mtimeMs: NOW_MS - 9 * DAY }, [path.win32.join(dumps, 'a.dmp')]: { size: 9, mtimeMs: NOW_MS - 9 * DAY } };
+  const one = await scanCachesDetailed(mk('win32', files, { fs: { denied: [dumps] } }).ctx);
+  assert.equal(one.partial, true);
+  assert.deepEqual(one.notes, ['1 cache folder could not be read, so what is inside was not checked.']);
+  const two = await scanCachesDetailed(mk('win32', files, { fs: { denied: [dumps, temp] } }).ctx);
+  assert.deepEqual(two.notes, ['2 cache folders could not be read, so what is inside was not checked.']);
+  const gone = await scanCachesDetailed(mk('win32', {}).ctx);
+  assert.deepEqual([gone.partial, gone.notes], [false, []]);
+});

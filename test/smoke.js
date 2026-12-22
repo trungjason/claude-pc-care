@@ -27,11 +27,11 @@ function problemsIn(doc, opts) {
   const problems = [];
   const invalid = doc.findings.map(validate).filter((errors) => errors.length > 0);
   const sensitive = doc.findings.filter((f) => f.paths.some((p) => isSensitive(p, opts))).length;
-  const failed = doc.notes.filter(failedOutright).length;
+  const failed = doc.notes.map(failedOutright).filter(Boolean);
   // validate() answers with fixed sentences that hold no names
   if (invalid.length > 0) problems.push(`${invalid.length} invalid findings: ${[...new Set(invalid.flat())].join('; ')}`);
   if (sensitive > 0) problems.push(`${sensitive} findings have a sensitive path`);
-  if (failed > 0) problems.push(`${failed} checks failed outright (see pc-care.log)`);
+  if (failed.length > 0) problems.push(`${failed.length} checks failed outright: ${failed.join(', ')}`);
   return problems;
 }
 

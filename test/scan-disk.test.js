@@ -526,6 +526,76 @@ test('m2: the overlap note says what was left out, and why', async () => {
   assert.match(note, /"Unused program: Big App" \(900\.0 MB\).*"App cache"/);
 });
 
+// ---------------------------------------------------------------- Task 16 Part 0
+
+// memFs with files, links and a realpath that follows the given aliases.
+function realFs(aliases, bad = {}, { files = {}, links = [] } = {}) {
+  const base = memFs(files, { platform: 'win32', links });
+  const realpath = async (p) => {
+    if (bad[p]) throw Object.assign(new Error(bad[p]), { code: bad[p] });
+    return aliases[p] || p;
+  };
+  return { promises: { ...base.promises, realpath } };
+}
+
+const twoDups = (kept1, kept2) => only({
+  leftovers: { findings: [f('leftover', ['C:\\Data\\f'], { id: 'left' })] },
+  duplicates: { findings: [dup(['C:\\x\\a'], kept1, { id: 'beside' }), dup(['C:\\x\\b'], kept2, { id: 'away' })] },
+});
+
+test('Q0a: an offered path that cannot be resolved costs only the duplicates whose kept copy lies in its folder', async () => {
+  const files = { 'C:\\Data\\f\\x': 1 };
+  const bad = { 'C:\\Data\\f': 'EPERM' };
+  const r = await scanDisk(ctxFor({ fs: realFs({}, bad, { files }) }), { scanners: twoDups('C:\\Data\\other\\a', 'C:\\k\\a') });
+  assert.deepEqual(ids(r), ['away', 'left']);
+  assert.equal(r.partial, true);
+  assert.ok(r.notes.some((x) => /leftover/.test(x) && /resolved/.test(x)), r.notes.join('|'));
+  // the kept copy is compared where it really is, against where the parent really is
+  const aliased = await scanDisk(ctxFor({ fs: realFs({ 'C:\\Data': 'D:\\Real', 'C:\\y\\a': 'D:\\Real\\z' }, bad, { files }) }), { scanners: twoDups('C:\\y\\a', 'C:\\k\\a') });
+  assert.deepEqual(ids(aliased), ['away', 'left']);
+});
+
+test('Q0a: a link, or a parent that cannot be resolved either, still costs every duplicate', async () => {
+  for (const [name, fs_] of [
+    ['a link', realFs({}, { 'C:\\Data\\f': 'EPERM' }, { links: ['C:\\Data\\f'] })],
+    ['no parent', realFs({}, { 'C:\\Data\\f': 'EPERM', 'C:\\Data': 'EPERM' }, { files: { 'C:\\Data\\f\\x': 1 } })],
+  ]) {
+    const r = await scanDisk(ctxFor({ fs: fs_ }), { scanners: twoDups('C:\\k\\a', 'C:\\k\\b') });
+    assert.deepEqual(ids(r), ['left'], name);
+    assert.equal(r.partial, true, name);
+    assert.ok(r.notes.some((x) => /leftover/.test(x) && /resolved/.test(x)), name);
+  }
+});
+
+const linkedProgram = () => f('program', [], {
+  id: 'prog', actions: [{ type: 'uninstall', reversible: false, kind: 'exe', command: ['C:\\Apps\\app\\unins.exe'] }],
+  evidence: { installLocation: 'C:\\Apps\\app', location: 'C:\\Apps\\app' },
+});
+
+test('Q0b: an install folder that is a link is resolved for the kept copy and the size check', async () => {
+  const fs_ = realFs({ 'C:\\Apps\\app': 'C:\\Real\\app' }, {}, { files: { 'C:\\Real\\app\\data.bin': 5000 }, links: ['C:\\Apps\\app'] });
+  const scanners = only({
+    programs: { findings: [linkedProgram()] },
+    duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\Real\\app\\a', { id: 'inside' }), dup(['C:\\x\\b'], 'C:\\k\\a', { id: 'away' })] },
+    largeFiles: { findings: [f('large-file', ['C:\\iso\\a.iso'], { id: 'same', sizeBytes: 5000 }), f('large-file', ['C:\\iso\\b.iso'], { id: 'other', sizeBytes: 6000 })] },
+  });
+  const r = await scanDisk(ctxFor({ fs: fs_ }), { scanners });
+  assert.deepEqual(ids(r), ['away', 'other', 'prog']);
+});
+
+test('Q0b: an install folder that cannot be resolved is said, and costs the duplicates beside it', async () => {
+  const fs_ = realFs({}, { 'C:\\Apps\\app': 'EPERM' }, { links: ['C:\\Apps\\app'] });
+  const scanners = only({
+    programs: { findings: [linkedProgram()] },
+    duplicates: { findings: [dup(['C:\\x\\a'], 'C:\\k\\a')] },
+    largeFiles: { findings: [f('large-file', ['C:\\iso\\b.iso'], { id: 'big', sizeBytes: 6000 })] },
+  });
+  const r = await scanDisk(ctxFor({ fs: fs_ }), { scanners });
+  assert.deepEqual(ids(r), ['big', 'prog']);
+  assert.equal(r.partial, true);
+  assert.ok(r.findings.find((x) => x.id === 'big').reasons.some((x) => /could not be read/.test(x)));
+});
+
 // ---------------------------------------------------------------- m3, m4, m5 (the smoke script)
 
 const smoke = require('./smoke');
@@ -555,4 +625,17 @@ test('m5: without --run the smoke script scans nothing and exits 0 with one line
   assert.equal(r.status, 0);
   assert.equal(r.stdout.trim().split('\n').length, 1);
   assert.match(r.stdout, /--run/);
+});
+
+test('Q0d: the smoke run fails on checks that could not be run, and names them with fixed words', () => {
+  const doc = (notes) => ({ findings: [], needsAdmin: [], partial: true, notes });
+  const opts = { platform: 'win32', home: HOME, env: {} };
+  const notes = [
+    'The check for caches failed: secretname', 'Leftover scan of secretname failed: boom', '1 project could not be checked because of an error.',
+    '2 programs could not be checked because of an error.', '2 cache locations could not be checked: secretname, other.',
+  ];
+  const [problem, ...rest] = smoke.problemsIn(doc(notes), opts);
+  assert.deepEqual(rest, []);
+  assert.equal(problem, '5 checks failed outright: caches, Leftover scan, projects, programs, cache locations');
+  assert.deepEqual(smoke.problemsIn(doc(['3 cache folders could not be read, so what is inside was not checked.']), opts), []);
 });

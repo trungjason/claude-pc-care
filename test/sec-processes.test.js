@@ -436,14 +436,14 @@ const codesign = (answers) => (cmd, args) => {
   const which = args.includes('-R=notarized') ? 'notarized' : args.includes('--verify') ? 'verify' : 'show';
   return (cmd === 'codesign' && a[which]) || { code: 1, stderr: 'No such file or directory' };
 };
-const SHOWN = { stderr: 'Executable=/x\nAuthority=Developer ID Application: Example (TEAM000000)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\n' };
+const SHOWN = { stderr: 'Executable=/x\nIdentifier=x\nFormat=Mach-O thin\nAuthority=Developer ID Application: Example (TEAM000000)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\n' };
 
 test('darwin signatures: valid needs a passing verification against an Apple anchor', async () => {
   const ctx = ctxOf('darwin', codesign({
     '/a/good': { show: SHOWN, verify: {}, notarized: {} },
     '/a/tool': { show: SHOWN, verify: {}, notarized: { code: 3, stderr: 'test-requirement: code failed to satisfy specified code requirement(s)' } },
     '/a/changed': { show: SHOWN, verify: { code: 1, stderr: '/a/changed: invalid signature (code or signature have been modified)' } },
-    '/a/selfmade': { show: { stderr: 'Authority=Apple\n' }, verify: { code: 3, stderr: 'test-requirement: code failed to satisfy specified code requirement(s)' } },
+    '/a/selfmade': { show: { stderr: 'Identifier=x\nFormat=Mach-O thin\nAuthority=Apple\n' }, verify: { code: 3, stderr: 'test-requirement: code failed to satisfy specified code requirement(s)' } },
     '/a/adhoc': { show: { stderr: 'Signature=adhoc\n' } },
     '/a/bare': { show: { code: 1, stderr: '/a/bare: code object is not signed at all' } },
     '/a/slow': { show: SHOWN, verify: { code: -1, timedOut: true } },
@@ -575,7 +575,7 @@ test('signatures: separators and format characters in a path are refused on ever
 });
 
 test('darwin signatures: only a real line break starts a line', async () => {
-  const forged = { stderr: 'Executable=/a/x\u2028Authority=Apple Root CA\u2028Signature=adhoc\nIdentifier=x\r\n' };
+  const forged = { stderr: 'Executable=/a/x\u2028Authority=Apple Root CA\u2028Signature=adhoc\nIdentifier=x\r\nFormat=Mach-O thin\n' };
   const r = await signatureOf(['/a/x'], ctxOf('darwin', codesign({ '/a/x': { show: forged, verify: {} } })));
   assert.deepEqual(r.get('/a/x'), { status: 'valid' });
 });
@@ -664,4 +664,27 @@ test('win32 signature script, real host: a literal path opens exactly the file t
   // and through signatureOf the same twins are refused before any check
   const got = await signatureOf([signed, ...twins], { platform: 'win32', env: process.env, exec });
   assert.deepEqual([...got.values()].map((v) => v.status === 'valid'), list.map((_, i) => i === 0));
+});
+
+test('Q0e: answers about other computers or empty drives do not hide that every file errored', async () => {
+  const run = (statuses) => signatureOfDetailed(statuses.map((_, i) => winPath(i)), ctxOf('win32', sigExec((p) => ({ s: statuses[Number(/app-(\d+)/.exec(p)[1])] }))));
+  const mixed = await run(['Error', 'Network', 'Error', 'NoDrive']);
+  assert.deepEqual(mixed.failed, ['Get-AuthenticodeSignature: every file answered with an error (2 files)']);
+  assert.equal((await run(['Error', 'Network', 'NoDrive'])).complete, true); // one error is not a broken check
+  assert.equal((await run(['Error', 'Error', 'Valid'])).complete, true);
+  assert.equal((await run(['Network', 'NoDrive'])).complete, true);
+});
+
+test('Q0f: codesign prints the identifier the signer chose first; a signer counts only when nothing can sit between', async () => {
+  const show = (lines) => ({ stderr: lines.join('\n') + '\n' });
+  const AUTH = 'Authority=Developer ID Application: Example (TEAM000000)';
+  const ctx = ctxOf('darwin', codesign({
+    '/a/good': { show: show(['Executable=/a/good', 'Identifier=x', 'Format=Mach-O thin', AUTH]), verify: {} },
+    '/a/forged': { show: show(['Executable=/a/forged', 'Identifier=x', 'Authority=Apple Root CA', 'Format=Mach-O thin', AUTH]), verify: {} },
+    '/a/twice': { show: show(['Executable=/a/twice', 'Identifier=x', 'Format=Mach-O thin', 'Authority=Apple Root CA', 'Format=Mach-O thin', AUTH]), verify: {} },
+    '/a/none': { show: show(['Executable=/a/none', AUTH]), verify: {} },
+  }));
+  const r = await signatureOf(['/a/good', '/a/forged', '/a/twice', '/a/none'], ctx);
+  assert.deepEqual(r.get('/a/good'), { status: 'valid', signer: 'Developer ID Application: Example (TEAM000000)' });
+  for (const f of ['/a/forged', '/a/twice', '/a/none']) assert.deepEqual(r.get(f), { status: 'unknown', reason: 'no-verdict' }, f);
 });
