@@ -52,6 +52,20 @@ function setup(t, { scope, extraCtx, now = NOW } = {}) {
   return { env, work, dir, home, ctx, run, finding, approve, go, lines, planFile };
 }
 
+// What act writes when it could not quarantine an item.
+const actionsFile = (s) => path.join(runDir(s.env, s.run.id), 'actions.jsonl');
+const recordNoQuarantine = (s, findingId) => fs.appendFileSync(actionsFile(s), JSON.stringify({ runId: s.run.id, findingId, outcome: 'skipped', reason: 'no-quarantine' }) + '\n');
+
+// fs on which no quarantine folder can be made.
+const noQuarantineFs = () => {
+  const f = Object.create(fs);
+  f.mkdirSync = (p, ...rest) => {
+    if (/quarantine/i.test(String(p))) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return fs.mkdirSync(p, ...rest);
+  };
+  return f;
+};
+
 const write = (p, text = 'x') => {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   fs.writeFileSync(p, text);
@@ -304,6 +318,7 @@ test('act replays the selector: a hand-edited plan cannot switch action, gating 
 test('the alternate action picked with <id>@<type> is the one act runs', async (t) => {
   const s = setup(t);
   const a = write(path.join(s.dir, 'a.txt'), 'x'.repeat(100));
+  recordNoQuarantine(s, 'fa');
   s.approve([s.finding('fa', [a], [Q, DEL])], ['fa@delete-permanent']);
   const noStat = Object.create(fs);
   noStat.statfsSync = undefined;
@@ -593,4 +608,47 @@ test('fakeExec: matches by command line or function, throws on an unknown call',
   assert.equal((await ex.run('echo', ['hi'])).stdout, 'hi');
   await assert.rejects(ex.run('rm', ['-rf', '/']), /unexpected call: rm -rf \//);
   assert.equal(ex.calls.length, 3);
+});
+
+// ---- "delete permanently" when quarantine is impossible (spec 6.3, ruling W1)
+
+test('after a no-quarantine skip, act names the selector, and that selector really deletes', async (t) => {
+  const s = setup(t);
+  const a = write(path.join(s.dir, 'a', 'one.bin'), 'x'.repeat(100));
+  s.ctx.fs = noQuarantineFs();
+  const finding = s.finding('fa', [path.dirname(a)], [Q]);
+  s.approve([finding]);
+  const first = await s.go();
+  assert.deepEqual(first.skipped, [{ id: 'fa', reason: 'no-quarantine' }]);
+  assert.match(renderActSummary(first), /fa: no-quarantine \(to delete it for good, which cannot be undone: plan approve fa@delete-permanent\)/);
+  s.approve([finding], ['fa@delete-permanent']);
+  const second = await s.go();
+  assert.deepEqual([second.done, second.skipped], [['fa'], []]);
+  assert.equal(fs.existsSync(path.dirname(a)), false);
+});
+
+test('act refuses a delete-permanent plan whose no-quarantine record is missing or no longer the latest', async (t) => {
+  for (const tamper of [
+    (s) => fs.rmSync(actionsFile(s)),
+    (s) => fs.appendFileSync(actionsFile(s), JSON.stringify({ runId: s.run.id, findingId: 'fa', outcome: 'skipped', reason: 'in-use' }) + '\n'),
+  ]) {
+    const s = setup(t);
+    const a = write(path.join(s.dir, 'a.txt'));
+    recordNoQuarantine(s, 'fa');
+    s.approve([s.finding('fa', [a], [Q])], ['fa@delete-permanent']);
+    tamper(s);
+    const r = await s.go();
+    assert.deepEqual(r.skipped, [{ id: 'fa', reason: 'plan-mismatch' }]);
+    assert.ok(fs.existsSync(a));
+  }
+});
+
+test('the no-quarantine delete is still subject to the protected-path and scope rules', async (t) => {
+  const s = setup(t);
+  const outside = write(path.join(s.work, 'elsewhere', 'a.txt'));
+  recordNoQuarantine(s, 'fa');
+  s.approve([s.finding('fa', [outside], [Q])], ['fa@delete-permanent']);
+  const r = await s.go();
+  assert.deepEqual(r.skipped, [{ id: 'fa', reason: 'protected: outside the run scope' }]);
+  assert.ok(fs.existsSync(outside));
 });

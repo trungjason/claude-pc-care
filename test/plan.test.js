@@ -126,8 +126,15 @@ test('a roll-up whose members are missing from the findings is refused', (t) => 
 
 const DEL = { type: 'delete-permanent', reversible: false };
 
+// A line of the run's own actions.jsonl, as act writes it.
+function record(env, runId, findingId, reason, extra) {
+  const line = { at: NOW.toISOString(), runId, findingId, action: 'quarantine', outcome: reason ? 'skipped' : 'done', ...(reason ? { reason } : {}), ...extra };
+  fs.appendFileSync(path.join(runDir(env, runId), 'actions.jsonl'), JSON.stringify(line) + '\n');
+}
+
 test('<id>@<type> picks an alternate action; plain id, tier and severity keep the first', (t) => {
-  const { approve } = setup(t, [F('alt1', 'check', [Q, DEL]), F('alt2', 'safe', [Q, DEL]), F('only', 'check', [Q])]);
+  const { env, run, approve } = setup(t, [F('alt1', 'check', [Q, DEL]), F('alt2', 'safe', [Q, DEL]), F('only', 'check', [Q])]);
+  record(env, run.id, 'alt1', 'no-quarantine');
   const one = (sels) => approve(sels).items.find((i) => i.findingId === 'alt1');
   assert.deepEqual([one(['alt1']).action, one(['alt1']).selector], [Q, 'alt1']);
   const alt = one(['alt1@delete-permanent']);
@@ -140,7 +147,8 @@ test('<id>@<type> picks an alternate action; plain id, tier and severity keep th
 
 test('<id>@<type> errors: unknown type, unknown id, conflicting picks, roll-ups', (t) => {
   const rollup = { ...F('roll1', 'safe', [Q]), kind: 'rollup', members: ['m1'] };
-  const { approve } = setup(t, [F('alt1', 'check', [Q, DEL]), F('m1', 'safe', [Q]), rollup, F('hands', 'handsoff', [])]);
+  const { env, run, approve } = setup(t, [F('alt1', 'check', [Q, DEL]), F('m1', 'safe', [Q]), rollup, F('hands', 'handsoff', [])]);
+  record(env, run.id, 'alt1', 'no-quarantine');
   assert.throws(() => approve(['alt1@uninstall']), /no uninstall action/);
   assert.throws(() => approve(['nope@quarantine']), /unknown finding id/);
   assert.throws(() => approve(['alt1', 'alt1@delete-permanent']), /conflicting selectors for alt1/);
@@ -267,4 +275,47 @@ test('V1: replaying a roll-up selector on an item that must be named is refused 
   const ev = evaluateSelection(m, 'roll1', new Map([[m.id, m], [roll.id, roll]]));
   assert.equal(ev.ok, false);
   assert.match(ev.error, /own id/);
+});
+
+// ---- "delete permanently" when quarantine is impossible (spec 6.3, ruling W1)
+
+const REFUSED = /alt@delete-permanent is only offered after act skipped that item with no-quarantine/;
+const oneQuarantine = (t) => setup(t, [F('alt', 'check', [Q]), F('other', 'check', [Q])]);
+
+test('<id>@delete-permanent is refused before act has skipped the item as no-quarantine', (t) => {
+  const { approve } = oneQuarantine(t);
+  assert.throws(() => approve(['alt@delete-permanent']), REFUSED);
+});
+
+test('<id>@delete-permanent is refused after another skip reason, or when a later result replaced the skip', (t) => {
+  for (const results of [['in-use'], ['partial: /x/alt: no-quarantine'], ['no-quarantine', 'in-use'], ['no-quarantine', null]]) {
+    const { env, run, approve } = oneQuarantine(t);
+    for (const reason of results) record(env, run.id, 'alt', reason);
+    assert.throws(() => approve(['alt@delete-permanent']), REFUSED, String(results));
+  }
+});
+
+test('<id>@delete-permanent is refused when another finding or another run had the skip', (t) => {
+  const { env, run, approve } = oneQuarantine(t);
+  record(env, run.id, 'other', 'no-quarantine');
+  record(env, run.id, 'alt', 'no-quarantine', { runId: '20260101-000000-abcd' }); // a line of another run
+  const earlier = startRun({ env, sessionId: 's2', skill: 'disk-cleanup', scope: ['/x'], now: NOW });
+  record(env, earlier.id, 'alt', 'no-quarantine');
+  assert.throws(() => approve(['alt@delete-permanent']), REFUSED);
+});
+
+test('<id>@delete-permanent is accepted after the skip, as an irreversible item named by its own id', (t) => {
+  const { env, run, approve } = oneQuarantine(t);
+  record(env, run.id, 'alt', 'no-quarantine');
+  const plan = approve(['alt@delete-permanent']);
+  assert.deepEqual(plan.items.map((i) => [i.action, i.selector, i.individuallyPicked]), [[DEL, 'alt@delete-permanent', true]]);
+  assert.match(summarizePlan(plan), /^Irreversible\n {2}delete-permanent /);
+});
+
+test('a tier pick or a roll-up id never turns a skipped item into delete-permanent', (t) => {
+  const rollup = { ...F('roll1', 'check', [Q]), kind: 'rollup', members: ['alt'] };
+  const { env, run, approve } = setup(t, [F('alt', 'check', [Q]), rollup]);
+  record(env, run.id, 'alt', 'no-quarantine');
+  for (const sel of ['tier:check', 'roll1', 'alt']) assert.deepEqual(approve([sel]).items.map((i) => i.action), [Q], sel);
+  assert.throws(() => approve(['roll1@delete-permanent']), /cannot take an @action/);
 });

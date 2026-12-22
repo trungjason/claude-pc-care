@@ -379,3 +379,14 @@ test('hook is internal: not in the usage text', async () => {
   assert.equal(await main(['nope'], { stdin: null, stdout: { write() {} }, stderr: { write: (s) => err.push(s) }, env: {} }), 2);
   assert.doesNotMatch(err.join(''), /hook/);
 });
+
+test('the act prompt lists a no-quarantine delete under Irreversible', (t) => {
+  const g = setup(t);
+  g.approve('f1');
+  fs.appendFileSync(path.join(runDir(g.env, g.run.id), 'actions.jsonl'), JSON.stringify({ runId: g.run.id, findingId: 'f1', outcome: 'skipped', reason: 'no-quarantine' }) + '\n');
+  approvePlan({ env: g.env, sessionId: 'A', selectors: ['f1@delete-permanent'], now: NOW });
+  const r = g.ask(g.shell(g.cli('act --session A')));
+  assert.equal(decision(r), 'ask');
+  assert.match(reason(r), /Irreversible\n {2}delete-permanent 1\.0 MB Title f1/);
+  assert.doesNotMatch(reason(r), /Reversible\n/);
+});
