@@ -1,0 +1,12 @@
+[
+  "windowsupdate.com", "update.microsoft.com", "windowsupdate.microsoft.com", "delivery.mp.microsoft.com", "download.microsoft.com",
+  "definitionupdates.microsoft.com", "wdcp.microsoft.com", "wd.microsoft.com", "smartscreen.microsoft.com", "smartscreen-prod.microsoft.com", "go.microsoft.com",
+  "msedge.api.cdp.microsoft.com", "update.googleapis.com", "safebrowsing.googleapis.com", "dl.google.com", "tools.google.com",
+  "aus5.mozilla.org", "download.mozilla.org", "ftp.mozilla.org", "updates.bravesoftware.com",
+  "swscan.apple.com", "swcdn.apple.com", "mesu.apple.com", "security.ubuntu.com", "security.debian.org",
+  "kaspersky.com", "bitdefender.com", "bitdefender.net", "avast.com", "avg.com", "avira.com", "eset.com", "norton.com",
+  "symantec.com", "symantecliveupdate.com", "mcafee.com", "trendmicro.com", "sophos.com", "malwarebytes.com", "mbamupdates.com",
+  "f-secure.com", "withsecure.com", "drweb.com", "pandasecurity.com", "clamav.net", "virustotal.com", "comodo.com", "webroot.com",
+  "crowdstrike.com", "sentinelone.com", "emsisoft.com", "gdatasoftware.com", "zonealarm.com", "360totalsecurity.com",
+  "k7computing.com", "quickheal.com", "ahnlab.com"
+]
