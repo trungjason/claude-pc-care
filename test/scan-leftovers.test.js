@@ -179,15 +179,41 @@ test('win32: a loose resemblance is a medium-confidence your-call finding that n
   assert.ok(f.reasons.some((r) => /loosely resembles an installed program \(BlueApp\)/.test(r)));
 });
 
-test('win32: <vendor>\\<product> folders are examined two levels down when the vendor matches an installed program', async () => {
+test('win32 (R-a): nothing below a folder that matches an installed program is ever offered; an unmatched vendor folder is one finding, not its children', async () => {
   const files = {
-    'C:\\ProgramData\\Contoso\\OldProduct\\a.bin': file(100),
+    'C:\\ProgramData\\Contoso\\OldProduct\\a.bin': file(100), // the vendor matches an installed program: in use, whatever is below it
     'C:\\ProgramData\\Contoso\\Foo Studio\\b.bin': file(100),
     'C:\\ProgramData\\Gone Vendor\\Product\\c.bin': file(100),
+    'C:\\ProgramData\\Gone Vendor\\Product2\\d.bin': file(100),
     'C:\\ProgramData\\Microsoft\\Windows\\d.bin': file(100),
   };
   const found = await scanLeftovers(mk('win32', { files }).ctx, { programs: PROGRAMS, complete: true });
-  assert.deepEqual(found.map((f) => f.paths[0]).sort(), ['C:\\ProgramData\\Contoso\\OldProduct', 'C:\\ProgramData\\Gone Vendor']);
+  assert.deepEqual(found.map((f) => f.paths[0]), ['C:\\ProgramData\\Gone Vendor']);
+});
+
+test('win32 (R-a): the subfolders of installed programs are not leftovers (Docker, Autodesk, VMware, Dropbox, G HUB, Malwarebytes, VS Code)', async () => {
+  const programs = [
+    prog('Docker Desktop', { publisher: 'Docker Inc.', installDir: 'C:\\Program Files\\Docker\\Docker' }),
+    prog('Autodesk AutoCAD 2024', { publisher: 'Autodesk, Inc.' }),
+    prog('VMware Workstation', { publisher: 'VMware, Inc.' }),
+    prog('Dropbox', { publisher: 'Dropbox, Inc.' }),
+    prog('Logitech G HUB', { publisher: 'Logitech', installDir: 'C:\\Program Files\\LGHUB' }),
+    prog('Malwarebytes', { publisher: 'Malwarebytes' }),
+    prog('Microsoft Visual Studio Code', { publisher: 'Microsoft Corporation' }),
+  ];
+  const R = `${HOMES.win32}\\AppData\\Roaming`;
+  const files = {};
+  for (const sub of ['Docker\\volumes', 'Docker\\image', 'Docker\\containers', 'Autodesk\\Adlm', 'Autodesk\\CLM', 'VMware\\VDM', 'Dropbox\\Update', 'LGHUB\\depots', 'Malwarebytes\\MBAMService']) files[`C:\\ProgramData\\${sub}\\a.bin`] = file(5000);
+  for (const sub of ['Code\\User', 'Code\\Backups']) files[`${R}\\${sub}\\a.json`] = file(500);
+  files['C:\\ProgramData\\OldApp\\a.bin'] = file(5000); // control: a real unmatched folder is still found
+  const found = await scanLeftovers(mk('win32', { files }).ctx, { programs, complete: true });
+  assert.deepEqual(found.map((f) => f.paths[0]), ['C:\\ProgramData\\OldApp']);
+});
+
+test('win32 (R-a): an unmatched vendor folder holding a folder that matches an installed program is in use', async () => {
+  const files = { 'C:\\ProgramData\\Mystery Vendor\\Foo Studio\\a.bin': file(100), 'C:\\ProgramData\\Other Vendor\\Plain\\a.bin': file(100) };
+  const found = await scanLeftovers(mk('win32', { files }).ctx, { programs: PROGRAMS, complete: true });
+  assert.deepEqual(found.map((f) => f.paths[0]), ['C:\\ProgramData\\Other Vendor']);
 });
 
 test('win32: a folder an installed program lives in (by install folder or executable) is never a leftover', async () => {
@@ -344,4 +370,139 @@ test('never throws on an unusual platform or a missing folder', async () => {
   assert.deepEqual(await scanLeftovers(ctx, { complete: true, programs: [prog('x')] }), []);
   const odd = mk('freebsd', { files: {} });
   assert.deepEqual(await scanLeftovers(odd.ctx, { complete: true, programs: [prog('x')] }), []);
+});
+
+// ---------------------------------------------------------------- fix round 1: shared folders (R-d)
+
+test('isShared (R-d): Windows and Microsoft components, Hyper-V, WSL, licensing, anti-cheat and update folders are always shared', () => {
+  const names = [
+    'Windows Defender', 'WindowsPowerShell', 'Windows Mail', 'Windows Photo Viewer', 'Windows Portable Devices', 'Windows Security', 'Windows Sidebar',
+    'WindowsHolographicDevices', 'Windows.old', 'Microsoft.NET', 'Microsoft Office', 'Hyper-V', 'WSL', 'FLEXnet', 'EasyAntiCheat', 'EasyAntiCheat_EOS', 'BattlEye',
+    'Package Cache', 'regid.1991-06.com.microsoft', 'ssh', 'USOShared', 'USOPrivate', 'SoftwareDistribution',
+  ];
+  for (const n of names) assert.equal(isShared(n, PROGRAMS), true, n);
+  assert.equal(isShared('OldApp', PROGRAMS), false);
+});
+
+test('win32 (R-d): OS, licensing and anti-cheat folders under Program Files and ProgramData are never flagged', async () => {
+  const files = {};
+  for (const n of ['Windows Defender', 'WindowsPowerShell', 'Windows Mail', 'Windows Photo Viewer', 'Windows Portable Devices', 'Windows Security', 'Windows Sidebar', 'Hyper-V', 'WSL']) files[`C:\\Program Files\\${n}\\a.bin`] = file(100);
+  for (const n of ['WindowsHolographicDevices', 'FLEXnet', 'EasyAntiCheat', 'regid.1991-06.com.microsoft', 'ssh', 'USOShared']) files[`C:\\ProgramData\\${n}\\a.bin`] = file(100);
+  assert.deepEqual(await scanLeftovers(mk('win32', { files }).ctx, { programs: PROGRAMS, complete: true }), []);
+});
+
+test('win32 (R-d): every folder of an install path below its root counts (ProgramData\\Tencent for QQ音乐 under Program Files (x86)\\Tencent\\QQMusic)', async () => {
+  const programs = [prog('QQ音乐', { publisher: '腾讯科技', installDir: 'C:\\Program Files (x86)\\Tencent\\QQMusic', executables: ['C:\\Program Files (x86)\\Tencent\\QQMusic\\QQMusic.exe'] })];
+  const files = { 'C:\\ProgramData\\Tencent\\a.bin': file(100), 'C:\\ProgramData\\OldApp\\a.bin': file(100) };
+  const found = await scanLeftovers(mk('win32', { files }).ctx, { programs, complete: true });
+  assert.deepEqual(found.map((f) => f.paths[0]), ['C:\\ProgramData\\OldApp']);
+  // the install folder's path counts with no executable known
+  const dirOnly = [prog('Zeta', { installDir: 'C:\\Program Files\\Acme Corp\\Zeta' })];
+  assert.deepEqual(await scanLeftovers(mk('win32', { files: { 'C:\\ProgramData\\Acme Corp\\a.bin': file(100) } }).ctx, { programs: dirOnly, complete: true }), []);
+  // the executable's own folders count as well
+  const exeOnly = [prog('Zeta', { executables: ['C:\\Program Files\\Acme Corp\\Zeta\\zeta.exe'] })];
+  const f2 = { 'C:\\ProgramData\\Acme Corp\\a.bin': file(100) };
+  assert.deepEqual(await scanLeftovers(mk('win32', { files: f2 }).ctx, { programs: exeOnly, complete: true }), []);
+});
+
+test('names that reduce to nothing comparable (symbols, emoji) are never flagged; non-Latin names are compared as they are', async () => {
+  const programs = [prog('Игра Студия', { publisher: 'Акме' }), prog('เกมส์ไทย')];
+  const files = {
+    'C:\\ProgramData\\🎮\\a.bin': file(100),
+    'C:\\ProgramData\\___\\a.bin': file(100),
+    'C:\\ProgramData\\Игра Студия\\a.bin': file(100),
+    'C:\\ProgramData\\เกมส์ไทย\\a.bin': file(100),
+    'C:\\ProgramData\\Старое Приложение\\a.bin': file(100), // a real unmatched folder in a non-Latin script is still found
+  };
+  const found = await scanLeftovers(mk('win32', { files }).ctx, { programs, complete: true });
+  assert.deepEqual(found.map((f) => f.paths[0]), ['C:\\ProgramData\\Старое Приложение']);
+  assert.ok(matchScore('🎮', programs) >= 0.6);
+  assert.ok(matchScore('เกมส์ไทย', programs) >= 0.6);
+  // vowel marks are part of a word: two different names with the same consonants are not the same name
+  assert.ok(matchScore('कुतुब', [prog('किताब')]) < 0.6);
+});
+
+// ---------------------------------------------------------------- fix round 1: programs the registry list leaves out (R-e)
+
+const PS_WIN = ({ registry = [], store, services, running = [] } = {}) => fakeExec((cmd, args, opts) => {
+  if (cmd !== 'powershell.exe') throw new Error(`unexpected ${cmd}`);
+  const s = String(opts.input);
+  if (s.includes('Get-AppxPackage')) {
+    if (!store) throw new Error('store query failed');
+    return { stdout: JSON.stringify(store) };
+  }
+  if (s.includes('CurrentControlSet')) {
+    if (!services) throw new Error('services query failed');
+    return { stdout: JSON.stringify(services) };
+  }
+  if (s.includes('Win32_Process')) return { stdout: JSON.stringify(running) };
+  if (s.includes('Uninstall')) return { stdout: JSON.stringify({ rows: registry, errors: 0, missing: 0 }) };
+  throw new Error('unexpected script');
+});
+const regRow = (o) => ({ key: 'K', name: 'X', publisher: null, version: '1.0', installLocation: null, systemComponent: null, parentKeyName: null, releaseType: null, ...o });
+
+test('win32 (R-e): hidden registry rows, Store packages and service executables are matched against, never listed', async () => {
+  const registry = [
+    regRow({ name: 'Visible Tool', installLocation: 'C:\\Program Files\\Visible Tool' }),
+    regRow({ name: 'Hiddenware Core', systemComponent: 1, installLocation: 'C:\\ProgramData\\Hiddenware' }),
+    regRow({ name: 'Orphan Update', parentKeyName: 'KB1', publisher: 'Zorblax' }),
+  ];
+  const store = { names: ['SpotifyAB.SpotifyMusic'], errors: 0 };
+  const services = { paths: ['"C:\\ProgramData\\SvcCo\\svc.exe" -k run'], errors: 0 };
+  const running = ['C:\\ProgramData\\RunCo\\run.exe'];
+  const files = {
+    'C:\\ProgramData\\Hiddenware\\a.bin': file(100), 'C:\\ProgramData\\Zorblax\\a.bin': file(100), 'C:\\ProgramData\\Spotify\\a.bin': file(100),
+    'C:\\ProgramData\\SvcCo\\svc.exe': file(100), 'C:\\ProgramData\\RunCo\\run.exe': file(100), 'C:\\ProgramData\\OldApp\\a.bin': file(100),
+  };
+  const { ctx } = mk('win32', { files });
+  ctx.exec = PS_WIN({ registry, store, services, running });
+  const d = await scanLeftoversDetailed(ctx);
+  assert.deepEqual(d.findings.map((f) => f.paths[0]), ['C:\\ProgramData\\OldApp']);
+  assert.equal(d.complete, true);
+});
+
+test('win32 (R-e): when the Store or the services query fails, leftovers treat the list as incomplete and offer nothing', async () => {
+  const registry = [regRow({ name: 'Visible Tool', installLocation: 'C:\\Program Files\\Visible Tool' })];
+  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: [], errors: 0 } };
+  for (const bad of [{ ...good, store: undefined }, { ...good, services: undefined }, { ...good, store: { names: [], errors: 2 } }, { ...good, services: { paths: [], errors: 1 } }]) {
+    const { ctx, logs } = mk('win32', { files: OLD_APP });
+    ctx.exec = PS_WIN({ registry, ...bad });
+    const d = await scanLeftoversDetailed(ctx);
+    assert.deepEqual(d.findings, [], JSON.stringify(bad));
+    assert.equal(d.complete, false);
+    assert.ok(logs.some((l) => /Leftover scan skipped/.test(l)));
+  }
+  // control: both answer, and the folder is offered
+  const { ctx } = mk('win32', { files: OLD_APP });
+  ctx.exec = PS_WIN({ registry, ...good });
+  assert.equal((await scanLeftovers(ctx)).length, 1);
+});
+
+test('(R-e) matchOnly programs given by the caller are used for matching, and a folder holding a running or service executable is in use', async () => {
+  const files = { 'C:\\ProgramData\\Quux\\a.bin': file(100), 'C:\\ProgramData\\RunCo\\run.exe': file(100), 'C:\\ProgramData\\OldApp\\a.bin': file(100) };
+  const matchOnly = [prog('Quux Suite', { source: 'registry-hidden' }), prog('run', { executables: ['C:\\ProgramData\\RunCo\\run.exe'], source: 'running', isApp: false })];
+  const found = await scanLeftovers(mk('win32', { files }).ctx, { programs: PROGRAMS, complete: true, matchOnly });
+  assert.deepEqual(found.map((f) => f.paths[0]), ['C:\\ProgramData\\OldApp']);
+  const unmatched = await scanLeftoversDetailed(mk('win32', { files }).ctx, { programs: PROGRAMS, complete: true, matchComplete: false });
+  assert.deepEqual(unmatched.findings, []);
+  assert.match(unmatched.notes[0], /incomplete/);
+});
+
+test('every leftover says that programs installed for another user of this PC cannot be seen, and that saved data may be inside', async () => {
+  const win = await scanLeftovers(mk('win32', { files: { ...OLD_APP, 'C:\\Program Files\\Gone App\\a.bin': file(100) } }).ctx, { programs: PROGRAMS, complete: true });
+  const lin = await scanLeftovers(mk('linux', { files: { '/home/alice/.cache/x/a': file(100), '/home/alice/.local/share/oldgame/a': file(100) } }).ctx, { complete: true, programs: [prog('foo-studio')] });
+  const mac = await scanLeftovers(mk('darwin', { files: { '/Users/alice/Library/Caches/com.old.tool/a': file(100) } }).ctx, { complete: true, programs: [prog('Foo Studio', { bundleId: 'com.contoso.foo' })] });
+  const all = [...win, ...lin, ...mac];
+  assert.ok(all.length >= 4);
+  for (const f of all) {
+    assert.ok(f.reasons.some((r) => /another user of this PC/i.test(r)), f.paths[0]);
+    assert.ok(f.reasons.some((r) => /databases, projects/i.test(r)), f.paths[0]);
+  }
+});
+
+test('darwin: information-only leftovers respect the run scope', async () => {
+  const files = { '/Users/alice/Library/Application Support/Old Tool/a.db': file(100) };
+  const programs = [prog('Foo Studio', { bundleId: 'com.contoso.foo' })];
+  assert.equal((await scanLeftovers(mk('darwin', { files }).ctx, { complete: true, programs })).length, 1);
+  assert.deepEqual(await scanLeftovers(mk('darwin', { files, scope: ['/Volumes/Other'] }).ctx, { complete: true, programs }), []);
 });

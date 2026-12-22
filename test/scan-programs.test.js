@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { listPrograms, listProgramsDetailed, scanPrograms, scanProgramsDetailed, splitCommand, allowFor, REGISTRY_SCRIPT, RUNNING_SCRIPT } = require('../lib/scan/disk/programs');
+const { listPrograms, listProgramsDetailed, scanPrograms, scanProgramsDetailed, splitCommand, allowFor, serviceExe, REGISTRY_SCRIPT, RUNNING_SCRIPT, STORE_SCRIPT, SERVICES_SCRIPT } = require('../lib/scan/disk/programs');
 const { lastUsed, answeredSources, decodeUserAssist, filetimeToMs, USERASSIST_SCRIPT } = require('../lib/scan/disk/lastused');
 const { validate } = require('../lib/findings');
 const { isProtected } = require('../lib/protect');
@@ -66,18 +66,19 @@ function mk(platform, { files = {}, fsOpts = {}, extras, exec, scope, isAdmin = 
 
 // Windows exec: the registry, UserAssist and running-process queries are told apart by their script.
 // registry rows travel in the {rows, errors, missing} envelope the script prints.
-function winExec({ registry = [], userAssist = [], running = [], fsutil = 'DisableLastAccess = 1  (User Managed, Disabled)', errors = 0, missing = 0, raw = {}, fail = {} } = {}) {
+function winExec({ registry = [], userAssist = [], running = [], fsutil = 'DisableLastAccess = 1  (User Managed, Disabled)', errors = 0, missing = 0, raw = {}, fail = {}, store = null, services = null } = {}) {
   return fakeExec((cmd, args, opts) => {
     if (cmd === 'powershell.exe') {
       const s = String(opts.input);
-      const which = s.includes('UserAssist') ? 'userAssist' : s.includes('Win32_Process') ? 'running' : s.includes('Uninstall') ? 'registry' : null;
+      const which = s.includes('UserAssist') ? 'userAssist' : s.includes('Get-AppxPackage') ? 'store' : s.includes('CurrentControlSet') ? 'services' : s.includes('Win32_Process') ? 'running' : s.includes('Uninstall') ? 'registry' : null;
+      if ((which === 'store' && !store && !fail.store && raw.store === undefined) || (which === 'services' && !services && !fail.services && raw.services === undefined)) throw new Error(`unexpected ${which} query`);
       if (which) {
         if (fail[which]) {
           if (fail[which] === 'throw') throw new Error('spawn failed');
           return fail[which];
         }
         if (raw[which] !== undefined) return { stdout: raw[which] };
-        const body = { registry: { rows: registry, errors, missing }, userAssist, running }[which];
+        const body = { registry: { rows: registry, errors, missing }, userAssist, running, store, services }[which];
         return { stdout: JSON.stringify(body) };
       }
     }
@@ -1158,4 +1159,107 @@ test('F4: an executable in a folder deeper than the searched levels also marks d
   const tidy = mk('win32', { files: { 'C:\\Apps\\Deep\\deepmain.exe': 1, 'C:\\Apps\\Deep\\a\\b\\c\\lib.dll': 1, 'C:\\Apps\\Deep\\a\\b\\d.exe': 1 }, exec: winExec({ registry }) });
   const [q] = await listPrograms(tidy.ctx);
   assert.equal(q.executablesPartial, undefined);
+});
+
+// ---------------------------------------------------------------- fix round 1 (R-e): programs only for matching
+
+test('win32 (R-e): hidden registry rows, Store packages, service executables and running programs come back as matchOnly, never as programs', async () => {
+  const registry = [
+    row({ name: 'Foo Studio', installLocation: FOO_DIR }),
+    row({ key: 'H', name: 'Hiddenware Core', publisher: 'Zorblax', systemComponent: 1, installLocation: 'D:\\Apps\\Hidden Rt' }),
+    row({ key: 'C', name: 'Hiddenware Update', parentKeyName: 'KB123' }),
+  ];
+  const store = { names: ['Contoso.PhotoApp', 'Microsoft.WindowsCalculator'], errors: 0 };
+  const services = { paths: ['"C:\\Program Files\\Svc Co\\svc.exe" -k run', 'C:\\Program Files\\Plain Co\\plain.exe /s', '\\SystemRoot\\system32\\drivers\\x.sys', 'system32\\drivers\\y.sys'], errors: 0 };
+  const { ctx } = mk('win32', { files: FOO_FILES, exec: winExec({ registry, store, services, running: ['D:\\Portable\\tool.exe'] }) });
+  const d = await listProgramsDetailed(ctx);
+  assert.deepEqual(d.programs.map((p) => p.name), ['Foo Studio']); // what scanPrograms sees is unchanged
+  assert.equal(d.complete, true);
+  assert.deepEqual(d.failed, []);
+  assert.equal(d.matchComplete, true);
+  assert.deepEqual(d.matchFailed, []);
+  const by = (src) => d.matchOnly.filter((m) => m.source === src);
+  const hidden = by('registry-hidden');
+  assert.deepEqual(hidden.map((m) => m.name).sort(), ['Hiddenware Core', 'Hiddenware Update']);
+  assert.equal(hidden.find((m) => m.name === 'Hiddenware Core').installDir, 'D:\\Apps\\Hidden Rt');
+  assert.equal(hidden.find((m) => m.name === 'Hiddenware Core').publisher, 'Zorblax');
+  assert.deepEqual(by('store').map((m) => m.name).sort(), ['Contoso.PhotoApp', 'Microsoft.WindowsCalculator']);
+  assert.deepEqual(by('service').flatMap((m) => m.executables).sort(), ['C:\\Program Files\\Plain Co\\plain.exe', 'C:\\Program Files\\Svc Co\\svc.exe']);
+  assert.deepEqual(by('running').flatMap((m) => m.executables), ['D:\\Portable\\tool.exe']);
+  for (const m of d.matchOnly) assert.equal(m.isApp, false);
+});
+
+test('win32 (R-e): a failing Store, services or running query makes matchComplete false and leaves complete (scanPrograms) alone', async () => {
+  const good = { store: { names: ['A.B'], errors: 0 }, services: { paths: [], errors: 0 } };
+  const cases = [
+    [{ ...good, store: null }, 'store'], // the query throws
+    [{ ...good, services: null }, 'services'],
+    [{ ...good, store: { names: [], errors: 3 } }, 'store'],
+    [{ ...good, services: { paths: [], errors: 1 } }, 'services'],
+    [{ ...good, raw: { store: 'not json' } }, 'store'],
+    [{ ...good, fail: { running: { code: 1 } } }, 'running'],
+  ];
+  for (const [o, label] of cases) {
+    const { ctx } = mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), ...o }) });
+    const d = await listProgramsDetailed(ctx);
+    assert.equal(d.complete, true, label);
+    assert.deepEqual(d.failed, [], label);
+    assert.equal(d.matchComplete, false, label);
+    assert.deepEqual(d.matchFailed, [label], label);
+    assert.equal((await scanProgramsDetailed(ctx)).complete, true, label);
+  }
+  const ok = mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), ...good }) });
+  assert.equal((await listProgramsDetailed(ok.ctx)).matchComplete, true);
+});
+
+test('win32 (R-e): the Store and services scripts are read-only, UTF-8 first, one statement per line', () => {
+  for (const script of [STORE_SCRIPT, SERVICES_SCRIPT]) {
+    const lines = script.split('\n');
+    assert.equal(lines[0], '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8');
+    assert.ok(lines.every((l) => !/[{,|(]\s*$/.test(l)), 'no line ends mid-statement');
+    assert.doesNotMatch(script, /Remove-|Set-|Start-|Stop-|Invoke-Expression|New-Item|Add-AppxPackage|Uninstall/);
+  }
+  assert.match(STORE_SCRIPT, /Get-AppxPackage/);
+  assert.doesNotMatch(STORE_SCRIPT, /-AllUsers/); // the current user only
+  assert.match(SERVICES_SCRIPT, /CurrentControlSet\\Services/);
+  assert.match(SERVICES_SCRIPT, /ImagePath/);
+});
+
+test('serviceExe: the executable of a service ImagePath, or null when it is not a plain absolute path', () => {
+  assert.equal(serviceExe('"C:\\Program Files\\Svc Co\\svc.exe" -k run'), 'C:\\Program Files\\Svc Co\\svc.exe');
+  assert.equal(serviceExe('C:\\Program Files\\Plain Co\\plain.exe /s'), 'C:\\Program Files\\Plain Co\\plain.exe');
+  assert.equal(serviceExe('C:\\Tools\\svc.exe'), 'C:\\Tools\\svc.exe');
+  assert.equal(serviceExe('\\SystemRoot\\system32\\drivers\\x.sys'), null);
+  assert.equal(serviceExe('system32\\drivers\\y.sys'), null);
+  assert.equal(serviceExe('%SystemRoot%\\system32\\z.exe'), null);
+  assert.equal(serviceExe('C:\\Tools\\run.cmd /c'), null);
+  assert.equal(serviceExe('C:\\Tools\\bad\u0007.exe'), null);
+  assert.equal(serviceExe(undefined), null);
+  assert.equal(serviceExe(''), null);
+});
+
+test('darwin and linux (R-e): running programs are matchOnly, sharing the one running-process query', async () => {
+  const exec = darwinExec({ running: '/Applications/Foo Studio.app/Contents/MacOS/Foo Studio\n/Users/alice/tools/portable/ptool\nlaunchd' });
+  const { ctx } = mk('darwin', { files: MAC_FILES, exec });
+  const d = await listProgramsDetailed(ctx);
+  assert.equal(d.matchComplete, true);
+  assert.deepEqual(d.matchOnly.filter((m) => m.source === 'running').flatMap((m) => m.executables).sort(), ['/Applications/Foo Studio.app/Contents/MacOS/Foo Studio', '/Users/alice/tools/portable/ptool']);
+  await scanPrograms(ctx);
+  assert.equal(exec.calls.filter((c) => c.key === 'ps -axo comm=').length, 1, 'one query serves the program list and the last-used estimate');
+  const down = darwinExec({ running: { code: 1 } });
+  const bad = await listProgramsDetailed(mk('darwin', { files: MAC_FILES, exec: down }).ctx);
+  assert.equal(bad.complete, true);
+  assert.equal(bad.matchComplete, false);
+  assert.deepEqual(bad.matchFailed, ['running']);
+});
+
+test('win32 (R-e): a service registered by its short (8.3) name is matched by its real folder as well', async () => {
+  const short = 'C:\\ProgramData\\LONGNA~1\\svc.exe';
+  const long = 'C:\\ProgramData\\Long Name Co\\svc.exe';
+  const services = { paths: [short], errors: 0 };
+  const { ctx } = mk('win32', { files: FOO_FILES, exec: winExec({ registry: registryFixture(), store: { names: [], errors: 0 }, services }) });
+  const base = ctx.fs;
+  ctx.fs = { ...base, promises: { ...base.promises, realpath: async (q) => (q === short ? long : q) } };
+  const d = await listProgramsDetailed(ctx);
+  assert.deepEqual(d.matchOnly.filter((m) => m.source === 'service').flatMap((m) => m.executables), [short, long]);
 });

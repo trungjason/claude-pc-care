@@ -180,10 +180,12 @@ function ageTree(dir, days) {
 test('build output: a node project whose sources are 400 days old gets its node_modules offered; one 10 days old does not', async (t) => {
   const { home, ctx } = tmpWorld(t);
   put(path.join(home, 'dev', 'old-app', 'package.json'), '{}');
+  put(path.join(home, 'dev', 'old-app', 'package-lock.json'), '{}'); // R-g: node_modules is offered only with a lockfile
   put(path.join(home, 'dev', 'old-app', 'src', 'index.js'), 'a');
   put(path.join(home, 'dev', 'old-app', 'node_modules', 'dep', 'index.js'), 'b'.repeat(500));
   ageTree(path.join(home, 'dev', 'old-app'), 400);
   put(path.join(home, 'dev', 'new-app', 'package.json'), '{}');
+  put(path.join(home, 'dev', 'new-app', 'package-lock.json'), '{}');
   put(path.join(home, 'dev', 'new-app', 'src', 'index.js'), 'a');
   put(path.join(home, 'dev', 'new-app', 'node_modules', 'dep', 'index.js'), 'b'.repeat(500));
   ageTree(path.join(home, 'dev', 'new-app'), 10);
@@ -209,12 +211,14 @@ test('build output: a recent change deep inside the project, or recent git activ
   const { home, ctx } = tmpWorld(t);
   const a = path.join(home, 'dev', 'deep-change');
   put(path.join(a, 'package.json'), '{}');
+  put(path.join(a, 'package-lock.json'), '{}');
   put(path.join(a, 'src', 'a', 'b', 'late.js'), 'x');
   put(path.join(a, 'node_modules', 'd', 'i.js'), 'y');
   ageTree(a, 500);
   setOld(path.join(a, 'src', 'a', 'b', 'late.js'), 3); // one recent file far inside
   const b = path.join(home, 'dev', 'git-active');
   put(path.join(b, 'package.json'), '{}');
+  put(path.join(b, 'package-lock.json'), '{}');
   put(path.join(b, 'node_modules', 'd', 'i.js'), 'y');
   put(path.join(b, '.git', 'HEAD'), 'ref: x');
   put(path.join(b, '.git', 'logs', 'HEAD'), 'log');
@@ -222,6 +226,7 @@ test('build output: a recent change deep inside the project, or recent git activ
   setOld(path.join(b, '.git', 'logs', 'HEAD'), 2); // a commit two days ago
   const c = path.join(home, 'dev', 'git-idle');
   put(path.join(c, 'package.json'), '{}');
+  put(path.join(c, 'package-lock.json'), '{}');
   put(path.join(c, 'node_modules', 'd', 'i.js'), 'y');
   put(path.join(c, '.git', 'HEAD'), 'ref: x');
   ageTree(c, 500);
@@ -311,6 +316,7 @@ test('build output: it never opens an output folder while searching, and a proje
   const { home, ctx } = tmpWorld(t);
   const p = path.join(home, 'dev', 'app');
   put(path.join(p, 'package.json'), '{}');
+  put(path.join(p, 'yarn.lock'), '');
   put(path.join(p, 'node_modules', 'dep', 'package.json'), '{}');
   put(path.join(p, 'node_modules', 'dep', 'node_modules', 'deeper', 'package.json'), '{}');
   ageTree(p, 500);
@@ -322,10 +328,10 @@ test('build output: it never opens an output folder while searching, and a proje
   assert.ok(!opened.some((d) => d.includes('node_modules')), 'node_modules was opened');
 });
 
-test('build output: a project with an unreadable folder or a cut-short walk is never offered; others are, marked partial', async () => {
+test('build output: a project with an unreadable folder or a cut-short walk is never offered; after the budget ends nothing is', async () => {
   const old = (size) => ({ size, mtimeMs: ago(500) });
   const files = {
-    'D:\\pcc-fake\\locked\\package.json': old(1), 'D:\\pcc-fake\\locked\\node_modules\\a.js': old(100), 'D:\\pcc-fake\\locked\\src\\a.js': old(1),
+    'D:\\pcc-fake\\locked\\package.json': old(1), 'D:\\pcc-fake\\locked\\yarn.lock': old(1), 'D:\\pcc-fake\\open\\yarn.lock': old(1), 'D:\\pcc-fake\\locked\\node_modules\\a.js': old(100), 'D:\\pcc-fake\\locked\\src\\a.js': old(1),
     'D:\\pcc-fake\\open\\package.json': old(1), 'D:\\pcc-fake\\open\\node_modules\\a.js': old(100),
   };
   const opts = { files, scope: ['D:\\pcc-fake'], fsOpts: { dirMtimes: { 'D:\\pcc-fake\\locked': ago(500), 'D:\\pcc-fake\\open': ago(500) } } };
@@ -336,20 +342,20 @@ test('build output: a project with an unreadable folder or a cut-short walk is n
   assert.deepEqual(denied.map((f) => f.paths[0]), ['D:\\pcc-fake\\open\\node_modules']);
 
   // The budget ends after the second folder is read (two checks per folder: this walk's and the lister's):
-  // "open" was read in full, "locked" never was.
+  // "open" was read in full, "locked" never was. Even "open" is not offered: its output can no longer be
+  // measured, so the newest file in it is unknown (R-g).
   const cut = mkMem('win32', opts);
   let calls = 0;
   cut.ctx.budgetMs = 1;
   cut.ctx.scanStartedAt = 0;
   cut.ctx.clock = () => (++calls > 4 ? 1e9 : 0);
   const partial = await scanBuildOutput(cut.ctx);
-  assert.deepEqual(partial.map((f) => f.paths[0]), ['D:\\pcc-fake\\open\\node_modules']);
-  assert.equal(partial[0].partial, true);
+  assert.deepEqual(partial, []);
 });
 
 test('build output: a project in a personal folder is offered, with the note that its id must be named', async () => {
   const doc = `${HOMES.win32}\\Documents\\code\\old`;
-  const files = { [`${doc}\\package.json`]: { size: 1, mtimeMs: ago(500) }, [`${doc}\\node_modules\\a.js`]: { size: 100, mtimeMs: ago(500) } };
+  const files = { [`${doc}\\package.json`]: { size: 1, mtimeMs: ago(500) }, [`${doc}\\package-lock.json`]: { size: 1, mtimeMs: ago(500) }, [`${doc}\\node_modules\\a.js`]: { size: 100, mtimeMs: ago(500) } };
   const { ctx } = mkMem('win32', { files, fsOpts: { dirMtimes: { [doc]: ago(500) } }, scope: [HOMES.win32] });
   const [f] = await scanBuildOutput(ctx);
   assert.ok(f);
@@ -531,9 +537,9 @@ test('duplicates: a copy in a personal folder is offered with the note that its 
 test('large files: a 1 GB file untouched for 400 days is a your-call finding; a byte less, or 100 days old, is not', async () => {
   assert.equal(DEFAULT_MIN_BYTES, 1024 ** 3);
   const files = {
-    'D:\\vm\\old.vhd': { size: 2 ** 30, mtimeMs: ago(400) },
-    'D:\\vm\\almost.vhd': { size: 2 ** 30 - 1, mtimeMs: ago(400) },
-    'D:\\vm\\recent.vhd': { size: 2 ** 31, mtimeMs: ago(100) },
+    'D:\\vm\\old.bak': { size: 2 ** 30, mtimeMs: ago(400) },
+    'D:\\vm\\almost.bak': { size: 2 ** 30 - 1, mtimeMs: ago(400) },
+    'D:\\vm\\recent.bak': { size: 2 ** 31, mtimeMs: ago(100) },
   };
   const { ctx } = mkMem('win32', { files, scope: ['D:\\'] });
   const found = await scanLargeFiles(ctx);
@@ -542,19 +548,19 @@ test('large files: a 1 GB file untouched for 400 days is a your-call finding; a 
   assert.deepEqual(validate(f), []);
   assert.equal(f.kind, 'large-file');
   assert.equal(f.tier, 'yours');
-  assert.deepEqual(f.paths, ['D:\\vm\\old.vhd']);
+  assert.deepEqual(f.paths, ['D:\\vm\\old.bak']);
   assert.equal(f.sizeBytes, 2 ** 30);
   assert.deepEqual(f.actions, [{ type: 'quarantine', reversible: true }]);
-  assert.match(f.title, /old\.vhd/);
+  assert.match(f.title, /old\.bak/);
   const o = { platform: 'win32', home: HOMES.win32, env: {}, scope: ['D:\\'], finding: f, individuallyPicked: false, action: 'quarantine' };
   assert.equal(isProtected(f.paths[0], o).protected, false);
 });
 
 test('large files: age is the newest of modified and created time, and online-only placeholders are skipped', async () => {
   const files = {
-    'D:\\v\\fresh-copy.iso': { size: 5000, mtimeMs: ago(900) },
-    'D:\\v\\cloud.iso': { size: 5000, mtimeMs: ago(900) },
-    'D:\\v\\old.iso': { size: 5000, mtimeMs: ago(900) },
+    'D:\\v\\fresh-copy.iso': { size: 5001, mtimeMs: ago(900) }, // distinct sizes: same-size files would have to be compared first (R-c)
+    'D:\\v\\cloud.iso': { size: 5002, mtimeMs: ago(900) },
+    'D:\\v\\old.iso': { size: 5003, mtimeMs: ago(900) },
   };
   const wrap = (base) => withStats(base, (p) => ({ birthtimeMs: p.endsWith('fresh-copy.iso') ? ago(3) : ago(900), blocks: p.endsWith('cloud.iso') ? 0 : 16 }));
   const found = await scanLargeFiles(mkMem('win32', { files, scope: ['D:\\'], wrap }).ctx, { minBytes: 1000 });
@@ -562,7 +568,8 @@ test('large files: age is the newest of modified and created time, and online-on
 });
 
 test('large files: nothing in program or system folders, and nothing already in another finding', async () => {
-  const big = (days = 900) => ({ size: 5000, mtimeMs: ago(days) });
+  let n = 5000;
+  const big = (days = 900) => ({ size: n++, mtimeMs: ago(days) }); // distinct sizes: same-size files would have to be compared first (R-c)
   const files = {
     'C:\\Program Files\\App\\data.pak': big(),
     'C:\\Program Files (x86)\\App\\data.pak': big(),
@@ -679,10 +686,14 @@ const DF = [
   '{"Active":"0","Reclaimable":"350.5MB","Size":"350.5MB","TotalCount":"9","Type":"Build Cache"}',
 ].join('\n');
 
+const CTX_KEY = 'docker context inspect --format {{.Endpoints.docker.Host}}';
+const LOCAL = { stdout: 'unix:///var/run/docker.sock\n' };
+
 function dockerCtx(platform, handlers) {
   const exec = fakeExec((cmd, args) => {
     const key = [cmd, ...args].join(' ');
     if (key in handlers) return typeof handlers[key] === 'function' ? handlers[key]() : handlers[key];
+    if (key === CTX_KEY) return LOCAL; // the usual case: the engine is this machine's own
     throw new Error(`unexpected ${key}`);
   });
   const ctx = { platform, home: HOMES[platform], env: { SystemDrive: 'C:' }, now: NOW, exec, fs: memFs({}, { platform }), isAdmin: false, scope: [platform === 'win32' ? 'C:\\' : '/'], log: () => {} };
@@ -714,7 +725,7 @@ test('docker (Linux): reclaimable images and build cache are two irreversible na
   assert.ok(img.reasons.some((r) => /built yourself/i.test(r) && /nowhere else/i.test(r)), 'says locally built images go too');
   assert.ok(cache.reasons.every((r) => !/nowhere else/i.test(r)));
   // volumes and containers are never offered; only the two read-only commands ran
-  assert.deepEqual(exec.calls.map((c) => c.key), [DF_KEY, INFO_KEY]);
+  assert.deepEqual(exec.calls.map((c) => c.key), [CTX_KEY, DF_KEY, INFO_KEY]);
   // act can run it by naming its id, and a tier pick does not take an irreversible action
   const byId = new Map(found.map((f) => [f.id, f]));
   assert.equal(evaluateSelection(img, img.id, byId).allowed, true);
@@ -776,4 +787,405 @@ test('docker: sizes parse as Docker prints them (decimal units, optional percent
   assert.equal(parseSize('lots'), null);
   assert.equal(parseSize(undefined), null);
   assert.equal(parseSize('12 parsecs'), null);
+});
+
+// ================================================================ fix round 1 (rulings R-b to R-h)
+
+const { scanCaches } = require('../lib/scan/disk/caches');
+
+const BIG = (days = 900) => ({ size: 5000, mtimeMs: ago(days) });
+const bigs = (...ps) => Object.fromEntries(ps.map((p) => [p, BIG()]));
+const treeFiles = async (ctx) => (await getTree(ctx, 1000)).files.map((f) => f.path).sort();
+const registryExec = (rows) => fakeExec((cmd, args, opts) => {
+  if (cmd === 'powershell.exe' && String(opts.input).includes('Uninstall')) return { stdout: JSON.stringify({ rows, errors: 0, missing: 0 }) };
+  throw new Error('unexpected call');
+});
+const regRow = (o) => ({ key: 'K', name: 'X', publisher: null, version: '1.0', installLocation: null, installDate: null, systemComponent: null, parentKeyName: null, releaseType: null, ...o });
+
+// A project on the in-memory fs: sources, an optional lockfile and a node_modules, all `days` old.
+function memProject(root, { lockfile = 'package-lock.json', nm = true, days = 500 } = {}) {
+  const old = { size: 10, mtimeMs: ago(days) };
+  const f = { [`${root}\\package.json`]: old, [`${root}\\src\\a.js`]: old };
+  if (lockfile) f[`${root}\\${lockfile}`] = old;
+  if (nm) f[`${root}\\node_modules\\dep\\i.js`] = { size: 100, mtimeMs: ago(days) };
+  return f;
+}
+const PCC = 'D:\\pcc-fake';
+const runBuild = (files, o = {}) => scanBuildOutput(mkMem('win32', { files, scope: [PCC], ...o }).ctx);
+const rootsOf = (found) => found.map((f) => f.evidence.project).sort();
+
+// ---------------------------------------------------------------- R-b: one copy never goes twice
+
+const CACHE_ENTRY = { id: 'test-pkg-cache', platforms: ['win32', 'darwin', 'linux'], category: 'package cache', title: 'Test package cache', tier: 'safe', paths: ['~/pkgcache'], reason: 'Downloaded again when needed.' };
+
+for (const newest of ['downloads', 'cache']) {
+  test(`R-b (C2): a file in Downloads or in a cache folder takes no part in duplicates: for no content are all copies offered (newest copy in ${newest})`, async (t) => {
+    const { home, ctx } = tmpWorld(t);
+    const dl = bigFile(path.join(home, 'Downloads', 'setup-pack.zip'), 3000);
+    const cache = bigFile(path.join(home, 'pkgcache', 'x', 'setup-pack.zip'), 3000);
+    const dev = bigFile(path.join(home, 'dev', 'copy', 'setup-pack.zip'), 3000);
+    const dev2 = bigFile(path.join(home, 'dev', 'copy2', 'setup-pack.zip'), 3000);
+    setOld(dl, newest === 'downloads' ? 150 : 400);
+    setOld(cache, newest === 'cache' ? 150 : 400);
+    setOld(dev, 300);
+    setOld(dev2, 200);
+    // a stale project whose gitignored dist holds another copy: build output is offered whole, so it takes no part
+    const proj = path.join(home, 'dev', 'stale');
+    put(path.join(proj, 'package.json'), '{}');
+    put(path.join(proj, '.gitignore'), 'dist/\n');
+    const built = bigFile(path.join(proj, 'dist', 'setup-pack.zip'), 3000);
+    ageTree(proj, 400);
+    const long = Date.now() - 900 * DAY;
+    ctx.fs = withStats(fs, (p) => (p.startsWith(home) ? { birthtimeMs: long } : null));
+    const entries = [CACHE_ENTRY];
+    const found = [
+      ...(await scanDownloads(ctx)),
+      ...(await scanBuildOutput(ctx)),
+      ...(await scanCaches(ctx, { entries })),
+      ...(await scanDuplicates(ctx, { minBytes: 1000, entries })),
+      ...(await scanLargeFiles(ctx, { minBytes: 1000, entries })),
+    ];
+    const offered = found.flatMap((f) => f.paths);
+    const covers = (p) => offered.some((o) => p === o || p.startsWith(o + path.sep));
+    assert.ok(offered.some((p) => p === dl), 'the old installer is offered by the downloads scanner');
+    assert.ok(offered.some((p) => p === cache || p === path.join(home, 'pkgcache')), 'the cache folder is offered by the cache scanner');
+    assert.ok(offered.includes(path.join(proj, 'dist')), 'the build output is offered by the build scanner');
+    assert.ok(![dl, cache, built, dev, dev2].every(covers), 'every copy of one file was offered');
+    // the two copies outside both places are still a duplicate pair of their own (the older one is listed)
+    const dups = found.filter((f) => f.kind === 'duplicate');
+    assert.equal(dups.length, 1);
+    assert.deepEqual(dups[0].paths, [dev]);
+    assert.ok(dups[0].reasons[0].includes(dev2));
+    assert.ok(!dups[0].paths.includes(dl) && !dups[0].paths.includes(cache));
+  });
+}
+
+test('R-b: a lone copy next to a file another scanner offers is neither a duplicate nor a large old file', async (t) => {
+  const { home, ctx } = tmpWorld(t);
+  const dl = bigFile(path.join(home, 'Downloads', 'big-image.iso'), 3000);
+  const dev = bigFile(path.join(home, 'dev', 'big-image.iso'), 3000);
+  setOld(dl, 150);
+  setOld(dev, 900); // old enough to be a large old file if nothing held it back
+  const long = Date.now() - 900 * DAY;
+  ctx.fs = withStats(fs, (p) => (p.startsWith(home) ? { birthtimeMs: long } : null));
+  assert.deepEqual((await scanDownloads(ctx)).map((f) => f.paths[0]), [dl]);
+  assert.deepEqual(await scanDuplicates(ctx, { minBytes: 1000 }), []);
+  assert.deepEqual(await scanLargeFiles(ctx, { minBytes: 1000 }), []);
+});
+
+test('R-b: a folder a cache entry covers is left out of large files too', async (t) => {
+  const { home, ctx } = tmpWorld(t);
+  const inCache = bigFile(path.join(home, 'pkgcache', 'x', 'big.bin'), 3000);
+  const solo = bigFile(path.join(home, 'dev', 'solo.bin'), 4000);
+  const long = Date.now() - 900 * DAY;
+  ctx.fs = withStats(fs, (p) => (p.startsWith(home) ? { mtimeMs: long, birthtimeMs: long } : null));
+  assert.deepEqual((await scanLargeFiles(ctx, { minBytes: 1000, entries: [CACHE_ENTRY] })).map((f) => f.paths[0]), [solo]);
+  assert.ok(fs.existsSync(inCache));
+});
+
+// ---------------------------------------------------------------- R-c: large files
+
+test('R-c (C3): a file with several names is never offered as a large file', async (t) => {
+  const { home, ctx } = tmpWorld(t);
+  const a = bigFile(path.join(home, 'dev', 'a.bin'), 3000);
+  try {
+    fs.linkSync(a, path.join(home, 'dev', 'a-link.bin'));
+  } catch {
+    t.skip('cannot create hard links here');
+    return;
+  }
+  const solo = bigFile(path.join(home, 'dev', 'solo.bin'), 4000);
+  const long = Date.now() - 900 * DAY;
+  ctx.fs = withStats(fs, (p) => (p.startsWith(home) ? { mtimeMs: long, birthtimeMs: long } : null));
+  assert.deepEqual((await scanLargeFiles(ctx, { minBytes: 1000 })).map((f) => f.paths[0]), [solo]);
+});
+
+test('R-c (C3): same-size files that could not be compared (unreadable, or hashing cut short) are left out of large files, and the result says partial', async (t) => {
+  const long = Date.now() - 900 * DAY;
+  const aged = (home) => withStats(fs, (p) => (p.startsWith(home) ? { mtimeMs: long, birthtimeMs: long } : null));
+  // a read error
+  const w = tmpWorld(t);
+  bigFile(path.join(w.home, 'dev', 'x.bin'), 3000);
+  const y = bigFile(path.join(w.home, 'dev', 'y.bin'), 3000);
+  const solo = bigFile(path.join(w.home, 'dev', 'solo.bin'), 4000);
+  w.ctx.fs = aged(w.home);
+  const open = w.ctx.fs.promises.open;
+  w.ctx.fs.promises.open = async (p, ...r) => {
+    if (p === y) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return open(p, ...r);
+  };
+  const found = await scanLargeFiles(w.ctx, { minBytes: 1000 });
+  assert.deepEqual(found.map((f) => f.paths[0]), [solo]);
+  assert.equal(found[0].partial, true);
+  // the time budget ends during hashing
+  const b = tmpWorld(t);
+  bigFile(path.join(b.home, 'dev', 'x.bin'), 5 * MB, { header: 'h' });
+  bigFile(path.join(b.home, 'dev', 'y.bin'), 5 * MB, { header: 'h' });
+  const solo2 = bigFile(path.join(b.home, 'dev', 'solo.bin'), 6 * MB, { header: 's' });
+  b.ctx.fs = aged(b.home);
+  let reads = 0;
+  const open2 = b.ctx.fs.promises.open;
+  b.ctx.fs.promises.open = async (p, ...r) => {
+    const fh = await open2(p, ...r);
+    const read = fh.read.bind(fh);
+    fh.read = async (...args) => { reads++; return read(...args); };
+    return fh;
+  };
+  b.ctx.budgetMs = 1;
+  b.ctx.scanStartedAt = 0;
+  b.ctx.clock = () => (reads >= 1 ? 1e9 : 0);
+  const cut = await scanLargeFiles(b.ctx, { minBytes: 1 * MB });
+  assert.deepEqual(cut.map((f) => f.paths[0]), [solo2]);
+  assert.equal(cut[0].partial, true);
+});
+
+// ---------------------------------------------------------------- R-f: what the shared walk never enters
+
+test('R-f (I3): the walk skips games, apps, VM and repository folders, Windows.old, disk images, databases and application folders (Windows)', async () => {
+  const files = {
+    ...bigs('D:\\SteamLibrary\\steamapps\\common\\G\\data.pak', 'D:\\Games\\Steam\\steamapps\\common\\H\\x.pak', 'C:\\XboxGames\\X\\a.bin', 'C:\\Windows.old\\a.bin', 'C:\\$WinREAgent\\a.bin',
+      'C:\\MSOCache\\a.bin', 'C:\\$WINDOWS.~BT\\a.bin', 'D:\\Docs\\$WINDOWS.~BT\\a.bin', 'D:\\Epic Games\\F\\a.bin', 'D:\\GOG Games\\G\\a.bin', 'D:\\Riot Games\\R\\a.bin', 'D:\\Docs\\Windows.old\\a.bin'),
+    ...bigs(...['a.vmdk', 'a.vdi', 'a.vhd', 'a.vhdx', 'a.qcow2', 'Docker.raw', 'a.hdd', 'a.avhdx', 'a.ost', 'a.pst', 'a.mdf', 'a.ldf', 'a.ibd', 'a.sqlite', 'a.db', 'B.VMDK'].map((n) => `D:\\x\\${n}`)),
+    ...bigs('D:\\Tools\\App\\app.exe', 'D:\\Tools\\App\\data\\big.pak', 'D:\\Tools\\Lib\\x.dll', 'D:\\Tools\\Lib\\y.bin', 'D:\\Tools\\Sub\\sub.so', 'D:\\Tools\\Sub\\z.bin', 'D:\\Tools\\Mac\\m.dylib', 'D:\\Tools\\Mac\\n.bin'),
+    ...bigs('D:\\x\\keep.bin', 'D:\\data\\ok\\a.bin', 'D:\\data\\ok\\sub\\b.iso'),
+  };
+  const { ctx } = mkMem('win32', { files, scope: ['C:\\', 'D:\\'] });
+  // data\big.pak is a folder below the binary, not beside it: walked (only direct neighbours belong to it)
+  assert.deepEqual(await treeFiles(ctx), ['D:\\Tools\\App\\data\\big.pak', 'D:\\data\\ok\\a.bin', 'D:\\data\\ok\\sub\\b.iso', 'D:\\x\\keep.bin']);
+});
+
+test('R-f (I3): the walk skips bundles, repositories, ~/Applications and dot folders under the home folder (macOS)', async () => {
+  const files = {
+    ...bigs('/Applications/Foo.app/Contents/a.bin', '/Applications/Utilities/a.bin', '/Applications/Xcode.app/Contents/Developer/a.bin', '/Users/alice/Applications/X/a.bin', '/Users/alice/Pictures/Lib.photoslibrary/a.bin',
+      '/Users/alice/Pictures/Old.photolibrary/a.bin', '/Users/alice/Music/Lib.musiclibrary/a.bin', '/Users/alice/Movies/Lib.tvlibrary/a.bin', '/Users/alice/Movies/p.fcpbundle/a.bin',
+      '/Users/alice/Music/s.logicx/a.bin', '/Users/alice/proj/x.bundle/a.bin', '/Users/alice/proj/y.framework/a.bin', '/Users/alice/Foo.app/Contents/b.bin',
+      '/Users/alice/.steam/a.bin', '/Users/alice/.var/app/a.bin', '/Users/alice/snap/a.bin'),
+    ...bigs('/Users/alice/src/repo.git/HEAD', '/Users/alice/src/repo.git/objects/pack/p.pack', '/Users/alice/src/repo.git/refs/heads/main'), // a bare repository
+    ...bigs('/Users/alice/src/wc/.svn/pristine/a.bin', '/Users/alice/src/wc/.hg/store/a.bin', '/Users/alice/src/wc/.bzr/a.bin'),
+    ...bigs('/Users/alice/docs/ok.bin', '/Users/alice/docs/objects/keep.bin'),
+  };
+  const { ctx } = mkMem('darwin', { files, scope: ['/'] });
+  assert.deepEqual(await treeFiles(ctx), ['/Users/alice/docs/objects/keep.bin', '/Users/alice/docs/ok.bin']);
+});
+
+test('R-f (I3): on Linux the walk skips /nix, /srv, /var, /opt and ~/snap, unless a scope entry lies inside', async () => {
+  const files = { ...bigs('/nix/store/a.bin', '/srv/db/a.bin', '/var/data/a.bin', '/opt/x/a.bin', '/home/alice/.steam/x/a.bin', '/home/alice/snap/x/a.bin', '/home/alice/.var/app/x/a.bin'), ...bigs('/home/alice/ok.bin') };
+  assert.deepEqual(await treeFiles(mkMem('linux', { files, scope: ['/'] }).ctx), ['/home/alice/ok.bin']);
+  assert.deepEqual(await treeFiles(mkMem('linux', { files, scope: ['/srv/db'] }).ctx), ['/srv/db/a.bin']);
+});
+
+test('R-f (I3): the install folder of every installed program is never walked', async () => {
+  const files = { ...bigs('D:\\Apps\\Baz Notes\\data.bin', 'D:\\Apps\\Baz Notes\\sub\\b.bin', 'D:\\Apps\\other\\b.bin') };
+  const { ctx } = mkMem('win32', { files, scope: ['D:\\'] });
+  ctx.exec = registryExec([regRow({ name: 'Baz Notes', installLocation: 'D:\\Apps\\Baz Notes' })]);
+  assert.deepEqual(await treeFiles(ctx), ['D:\\Apps\\other\\b.bin']);
+});
+
+test('R-f (I3): disk images and databases are never duplicates or large-file findings, whatever the walk does', async (t) => {
+  const { home, ctx } = tmpWorld(t);
+  const long = Date.now() - 900 * DAY;
+  const a = bigFile(path.join(home, 'dev', 'a.vmdk'), 3000);
+  bigFile(path.join(home, 'dev', 'b.vmdk'), 3000);
+  const c = bigFile(path.join(home, 'dev', 'c.sqlite'), 3000);
+  bigFile(path.join(home, 'dev', 'd.sqlite'), 3000);
+  ctx.fs = withStats(fs, (p) => (p.startsWith(home) ? { mtimeMs: long, birthtimeMs: long } : null));
+  assert.deepEqual(await scanDuplicates(ctx, { minBytes: 1000 }), []);
+  assert.deepEqual(await scanLargeFiles(ctx, { minBytes: 1000 }), []);
+  assert.ok(a && c);
+});
+
+// ---------------------------------------------------------------- R-g: build output only when the project is idle and the output is plainly rebuildable
+
+test('R-g (I4): node_modules needs a lockfile in the project, or in a parent up to the repository root', async () => {
+  assert.deepEqual(await runBuild(memProject(`${PCC}\\nolock`, { lockfile: null })), []);
+  for (const name of ['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb']) {
+    assert.equal((await runBuild(memProject(`${PCC}\\p`, { lockfile: name }))).length, 1, name);
+  }
+  const old = { size: 10, mtimeMs: ago(500) };
+  const mono = { ...memProject(`${PCC}\\mono\\pkg`, { lockfile: null }), [`${PCC}\\mono\\yarn.lock`]: old, [`${PCC}\\mono\\.git\\HEAD`]: old };
+  assert.deepEqual(rootsOf(await runBuild(mono)), [`${PCC}\\mono\\pkg`]);
+  const loose = { ...memProject(`${PCC}\\loose\\pkg`, { lockfile: null }), [`${PCC}\\loose\\yarn.lock`]: old }; // no repository root: only the project itself counts
+  assert.deepEqual(await runBuild(loose), []);
+});
+
+test('R-g (I4): nothing under resources/app, in a dot folder under the home folder, or in an install folder', async () => {
+  assert.deepEqual(await runBuild(memProject(`${PCC}\\apps\\Foo\\resources\\app`)), []);
+  assert.equal((await runBuild(memProject(`${PCC}\\apps\\Foo\\app`))).length, 1);
+  // a dot folder directly under home (a scope entry may lie inside: the walk itself starts there)
+  const posix = (files) => Object.fromEntries(Object.entries(files).map(([k, v]) => [k.replace(/\\/g, '/'), v]));
+  assert.deepEqual(await scanBuildOutput(mkMem('linux', { files: posix(memProject('/home/alice/.vscode/extensions/ext')), scope: ['/home/alice/.vscode/extensions'] }).ctx), []);
+  assert.equal((await scanBuildOutput(mkMem('linux', { files: posix(memProject('/home/alice/dev/p')), scope: ['/home/alice/dev'] }).ctx)).length, 1);
+  // the install folder of an installed program
+  const inst = mkMem('win32', { files: memProject(`${PCC}\\Apps\\Baz`), scope: [`${PCC}\\Apps\\Baz`] });
+  inst.ctx.exec = registryExec([regRow({ name: 'Baz', installLocation: `${PCC}\\Apps\\Baz` })]);
+  assert.deepEqual(await scanBuildOutput(inst.ctx), []);
+  assert.equal((await scanBuildOutput(mkMem('win32', { files: memProject(`${PCC}\\Apps\\Baz`), scope: [`${PCC}\\Apps\\Baz`] }).ctx)).length, 1);
+});
+
+test('R-g (I4): a project built recently is in use: the output folder\'s own time, or the newest file in it, counts as activity', async () => {
+  const p = `${PCC}\\built`;
+  const base = () => memProject(p);
+  assert.equal((await runBuild(base(), { fsOpts: { dirMtimes: { [p]: ago(500) } } })).length, 1); // control: all old
+  const folderTime = await runBuild(base(), { fsOpts: { dirMtimes: { [p]: ago(500), [`${p}\\node_modules`]: ago(1) } } });
+  assert.deepEqual(folderTime, []);
+  const newFile = { ...base(), [`${p}\\node_modules\\dep\\fresh.js`]: { size: 5, mtimeMs: ago(2) } };
+  const times = { [p]: ago(500), [`${p}\\node_modules`]: ago(500), [`${p}\\node_modules\\dep`]: ago(500) };
+  assert.deepEqual(await runBuild(newFile, { fsOpts: { dirMtimes: times } }), []);
+});
+
+test('R-g (I4): nested projects share the newest activity of the whole nest (a sibling package changed yesterday)', async () => {
+  const root = `${PCC}\\mono`;
+  const fresh = { size: 5, mtimeMs: ago(1) };
+  const files = { ...memProject(root), ...memProject(`${root}\\pkgA`), ...memProject(`${root}\\pkgB`), [`${root}\\pkgB\\src\\new.js`]: fresh };
+  const times = { [root]: ago(500), [`${root}\\pkgA`]: ago(500), [`${root}\\pkgB`]: ago(500) };
+  assert.deepEqual(await runBuild(files, { fsOpts: { dirMtimes: times } }), []);
+  // control: with nothing recent, the whole nest is offered
+  const idle = { ...memProject(root), ...memProject(`${root}\\pkgA`), ...memProject(`${root}\\pkgB`) };
+  assert.deepEqual(rootsOf(await runBuild(idle, { fsOpts: { dirMtimes: times } })), [root, `${root}\\pkgA`, `${root}\\pkgB`].sort());
+});
+
+test('R-g/R-h: a change three levels down reaches the outermost project (every enclosing project hears of it)', async () => {
+  const root = `${PCC}\\top`;
+  const mid = `${root}\\mid`;
+  const leaf = `${mid}\\leaf`;
+  const files = { ...memProject(root), ...memProject(mid, { nm: false }), ...memProject(leaf, { nm: false }), [`${leaf}\\src\\new.js`]: { size: 5, mtimeMs: ago(1) } };
+  const times = { [root]: ago(500), [mid]: ago(500), [leaf]: ago(500) };
+  assert.deepEqual(await runBuild(files, { fsOpts: { dirMtimes: times } }), []);
+});
+
+test('R-h: a project whose walk is cut short by the time budget is never offered, whichever check ends it', async () => {
+  const p = `${PCC}\\p`;
+  const run = async (expireAfter) => {
+    const { ctx } = mkMem('win32', { files: memProject(p), scope: [p] });
+    let calls = 0;
+    ctx.budgetMs = 1;
+    ctx.scanStartedAt = 0;
+    ctx.clock = () => (++calls > expireAfter ? 1e9 : 0);
+    return { found: await scanBuildOutput(ctx), tree: await getTree(ctx) };
+  };
+  assert.equal((await run(1e9)).found.length, 1); // control: the budget never ends
+  const atTop = await run(2); // ends before the project's src folder is read (the loop's own check)
+  assert.deepEqual(atTop.found, []);
+  assert.equal(atTop.tree.partial, true);
+  assert.deepEqual(atTop.tree.projects.map((x) => x.incomplete), [true]);
+  const inWalk = await run(3); // ends inside the walk of src
+  assert.deepEqual(inWalk.found, []);
+  assert.equal(inWalk.tree.partial, true);
+  assert.deepEqual(inWalk.tree.projects.map((x) => x.incomplete), [true]);
+});
+
+test('R-h: a build-output folder act would refuse (inside Program Files) is never offered', async () => {
+  const pf = 'C:\\Program Files\\MyDev';
+  const files = memProject(`${pf}\\proj`);
+  const { ctx } = mkMem('win32', { files, scope: [pf] });
+  assert.deepEqual(await scanBuildOutput(ctx), []);
+  assert.equal((await getTree(ctx)).projects.length, 1, 'the project itself was found: only the guard keeps it out');
+});
+
+test('R-h: duplicates never list a copy with several names (nlink), and never count two names of one file as two files (inode), each on its own', async (t) => {
+  const long = Date.now() - 900 * DAY;
+  // nlink alone: two separate files, the older one reports another name elsewhere
+  const n = tmpWorld(t);
+  const old = bigFile(path.join(n.home, 'dev', 'old.bin'), 3000);
+  const fresh = bigFile(path.join(n.home, 'dev', 'fresh.bin'), 3000);
+  setOld(old, 30);
+  setOld(fresh, 1);
+  n.ctx.fs = withStats(fs, (p) => (p === old ? { nlink: 2 } : null));
+  assert.deepEqual(await scanDuplicates(n.ctx, { minBytes: 1000 }), []);
+  assert.ok(fs.existsSync(fresh));
+  // inode alone: two names of one file, both claiming a single link
+  const i = tmpWorld(t);
+  const a = bigFile(path.join(i.home, 'dev', 'a.bin'), 3000);
+  try {
+    fs.linkSync(a, path.join(i.home, 'dev', 'b.bin'));
+  } catch {
+    t.skip('cannot create hard links here');
+    return;
+  }
+  if (String(fs.lstatSync(a, { bigint: true }).ino) === '0') {
+    t.skip('this file system reports no inode numbers');
+    return;
+  }
+  i.ctx.fs = withStats(fs, (p) => (p.startsWith(i.home) ? { nlink: 1, mtimeMs: long } : null));
+  assert.deepEqual(await scanDuplicates(i.ctx, { minBytes: 1000 }), []);
+});
+
+// ---------------------------------------------------------------- minors: docker
+
+test('docker (minor): no findings unless the endpoint is a local socket or pipe', async () => {
+  const handlers = (host) => ({ [CTX_KEY]: host, [DF_KEY]: { stdout: DF }, [INFO_KEY]: { stdout: '/var/lib/docker\n' } });
+  assert.equal((await scanDocker(dockerCtx('linux', handlers(LOCAL)).ctx)).length, 2);
+  assert.equal((await scanDocker(dockerCtx('win32', handlers({ stdout: 'npipe:////./pipe/dockerDesktopLinuxEngine\n' })).ctx)).length, 2);
+  for (const host of [{ stdout: 'ssh://deploy@build-host\n' }, { stdout: 'tcp://10.0.0.5:2375\n' }, { stdout: 'tcp://127.0.0.1:2375\n' }, { stdout: '\n' }, { code: 1, stderr: 'unknown command' }, { stdout: 'unix://relative' }]) {
+    const { ctx, exec } = dockerCtx('linux', handlers(host));
+    assert.deepEqual(await scanDocker(ctx), [], JSON.stringify(host));
+    assert.ok(!exec.calls.some((c) => c.key === DF_KEY), 'nothing is asked of a remote engine');
+  }
+  // DOCKER_HOST decides before any context is read
+  for (const [value, expected] of [['tcp://10.0.0.5:2376', 0], ['ssh://u@h', 0], ['unix:///var/run/docker.sock', 2], ['npipe:////./pipe/docker_engine', 2]]) {
+    const { ctx } = dockerCtx('linux', { [DF_KEY]: { stdout: DF }, [INFO_KEY]: { stdout: '/var/lib/docker\n' } });
+    ctx.env = { DOCKER_HOST: value };
+    assert.equal((await scanDocker(ctx)).length, expected, value);
+  }
+});
+
+test('docker (minor): on Linux the build-cache figure is called an upper limit', async () => {
+  const { ctx } = dockerCtx('linux', { [CTX_KEY]: LOCAL, [DF_KEY]: { stdout: DF }, [INFO_KEY]: { stdout: '/var/lib/docker\n' } });
+  const [img, cache] = await scanDocker(ctx);
+  assert.ok(cache.reasons.some((r) => /upper limit/i.test(r) && /not in use/i.test(r)));
+  assert.ok(!img.reasons.some((r) => /upper limit/i.test(r)));
+});
+
+// ---------------------------------------------------------------- fix round 1: gaps found on verification
+
+test('R-f: a binary at a drive root or in Downloads holds back only the files directly beside it, never what is below', async () => {
+  const files = bigs('D:\\tool.exe', 'D:\\beside.bin', 'D:\\data\\a.bin', 'D:\\data\\deep\\b.iso',
+    `${HOMES.win32}\\Downloads\\setup.exe`, `${HOMES.win32}\\Downloads\\beside.bin`, `${HOMES.win32}\\Downloads\\films\\c.bin`);
+  const { ctx } = mkMem('win32', { files, scope: ['D:\\', HOMES.win32] });
+  assert.deepEqual(await treeFiles(ctx), [`${HOMES.win32}\\Downloads\\films\\c.bin`, 'D:\\data\\a.bin', 'D:\\data\\deep\\b.iso']);
+});
+
+test('R-c (C3): a same-size file that changes while it is compared is left out of large files, and so is its twin', async (t) => {
+  const { home, ctx } = tmpWorld(t);
+  const x = bigFile(path.join(home, 'dev', 'x.bin'), 3000);
+  const y = bigFile(path.join(home, 'dev', 'y.bin'), 3000);
+  const other = bigFile(path.join(home, 'dev', 'other.bin'), 3000, { header: 'different' });
+  const solo = bigFile(path.join(home, 'dev', 'solo.bin'), 4000);
+  for (const p of [x, y, other, solo]) setOld(p, 900);
+  const long = Date.now() - 900 * DAY;
+  ctx.fs = withStats(fs, (p) => (p.startsWith(home) ? { birthtimeMs: long } : null));
+  const open = ctx.fs.promises.open;
+  ctx.fs.promises.open = async (p, ...r) => {
+    if (p === y) setOld(y, 800); // still old enough to be a large old file, but no longer what was measured
+    return open(p, ...r);
+  };
+  const found = await scanLargeFiles(ctx, { minBytes: 1000 });
+  assert.deepEqual(found.map((f) => f.paths[0]), [solo]);
+  assert.equal(found[0].partial, true);
+});
+
+test('R-g (I4): an output folder that cannot be measured completely cannot be shown to be idle: nothing of its nest is offered', async () => {
+  const p = `${PCC}\\p`;
+  const files = { ...memProject(p), [`${p}\\node_modules\\locked\\x.js`]: { size: 5, mtimeMs: ago(1) }, ...memProject(`${PCC}\\other`) };
+  const times = { [p]: ago(500), [`${p}\\node_modules`]: ago(500), [`${p}\\node_modules\\dep`]: ago(500), [`${p}\\node_modules\\locked`]: ago(500) };
+  const found = await runBuild(files, { fsOpts: { dirMtimes: times, denied: [`${p}\\node_modules\\locked`] } });
+  assert.deepEqual(rootsOf(found), [`${PCC}\\other`]);
+});
+
+test('docker (minor): DOCKER_CONTEXT is confirmed as local too, whatever DOCKER_HOST says', async () => {
+  const named = (name) => `docker context inspect ${name} --format {{.Endpoints.docker.Host}}`;
+  const run = async (env, endpoint) => {
+    const { ctx, exec } = dockerCtx('linux', { [CTX_KEY]: LOCAL, [named('prod')]: { stdout: endpoint }, [DF_KEY]: { stdout: DF }, [INFO_KEY]: { stdout: '/var/lib/docker\n' } });
+    ctx.env = env;
+    return { found: await scanDocker(ctx), keys: exec.calls.map((c) => c.key) };
+  };
+  for (const env of [{ DOCKER_CONTEXT: 'prod' }, { DOCKER_CONTEXT: 'prod', DOCKER_HOST: 'unix:///var/run/docker.sock' }]) {
+    const remote = await run(env, 'ssh://deploy@build-host\n');
+    assert.deepEqual(remote.found, [], JSON.stringify(env));
+    assert.ok(!remote.keys.includes(DF_KEY));
+    assert.equal((await run(env, 'unix:///run/user/1000/docker.sock\n')).found.length, 2);
+  }
+  // a name that could be read as an option is never passed to docker
+  const odd = await run({ DOCKER_CONTEXT: '--help' }, '');
+  assert.deepEqual(odd, { found: [], keys: [] });
 });
