@@ -709,3 +709,141 @@ test('nothing is left running when scanDisk ends, also when it fails', async () 
   await watched;
   await assert.rejects(run, /stop/);
 });
+
+// ---------------------------------------------------------------- D1: the scope and the time budget
+
+// A clock that moves on with every folder that is read, and the folders that were read.
+function slowDisk(files, { ms = 1, scope, budgetMs, fsOpts = {}, ...over }) {
+  let now = 0;
+  const opened = [];
+  const listed = [];
+  const base = memFs(files, { platform: 'win32', ...fsOpts });
+  const promises = {
+    ...base.promises,
+    opendir: async (p, ...a) => {
+      now += ms;
+      opened.push(p);
+      return base.promises.opendir(p, ...a);
+    },
+    readdir: async (p, ...a) => {
+      listed.push(p);
+      return base.promises.readdir(p, ...a);
+    },
+  };
+  const ctx = ctxFor({ scope, budgetMs, scanStartedAt: 0, clock: () => now, fs: { ...base, promises }, ...over });
+  return { ctx, opened, listed, clock: () => now, spend: (n) => { now += n; } };
+}
+
+test('D1: nothing outside the scope is measured, and the budget is there for what is inside it', async () => {
+  const files = { 'C:\\hiberfil.sys': { size: 100 * MB, mtimeMs: OLD }, 'C:\\Windows\\WinSxS\\a': { size: 5, mtimeMs: OLD }, 'C:\\Windows\\Temp\\b\\c.tmp': { size: 5, mtimeMs: OLD } };
+  for (let i = 0; i < 60; i++) {
+    files[H(`AppData\\Local\\Temp\\old${i}\\a.bin`)] = { size: MB, mtimeMs: OLD };
+    files[H(`AppData\\Local\\npm-cache\\_cacache\\${i}\\a.bin`)] = { size: MB, mtimeMs: OLD };
+    files[H(`AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\${i}\\a.bin`)] = { size: MB, mtimeMs: OLD };
+    files[H(`AppData\\Local\\Gone${i}\\a.bin`)] = { size: MB, mtimeMs: OLD };
+    files[`C:\\Data\\x${i}\\a.bin`] = { size: MB, mtimeMs: OLD };
+  }
+  files['D:\\small\\movie.iso'] = { size: 2000 * MB, mtimeMs: OLD };
+  const env = { SystemRoot: 'C:\\Windows', LOCALAPPDATA: H('AppData\\Local'), TEMP: H('AppData\\Local\\Temp') };
+  const w = slowDisk(files, { scope: ['D:\\small'], budgetMs: 40, env });
+  const r = await scanDisk(w.ctx);
+  assert.deepEqual(w.opened.filter((p) => !p.startsWith('D:\\small')), []);
+  assert.deepEqual(r.findings.map((x) => x.paths), [['D:\\small\\movie.iso']], JSON.stringify(r.notes));
+  // each item of a full Temp folder would be judged: that was where the time went
+  for (const p of [H('AppData\\Local\\Temp'), 'C:\\Windows\\Temp', H('AppData\\Local')]) assert.ok(!w.listed.includes(p), p);
+  assert.deepEqual(r.needsAdmin, []);
+  assert.ok(!r.notes.some((x) => /budget|^The check for/.test(x)), r.notes.join('|'));
+  // the same places are looked at, and named, when they are in the scope
+  const whole = await scanDisk(slowDisk(files, { scope: ['C:\\'], budgetMs: 1e6, env }).ctx);
+  assert.ok(whole.needsAdmin.includes('WinSxS component store size'));
+  assert.ok(whole.findings.some((x) => x.kind === 'cache'));
+});
+
+test('D1: old installers are found in a scope that is only the Downloads folder', async () => {
+  const files = { ...FILES };
+  for (let i = 0; i < 60; i++) files[H(`AppData\\Local\\Temp\\old${i}\\a.bin`)] = { size: MB, mtimeMs: OLD };
+  const w = slowDisk(files, { scope: [H('Downloads')], budgetMs: 30, env: { TEMP: H('AppData\\Local\\Temp') } });
+  const r = await scanDisk(w.ctx);
+  const members = r.findings.filter((x) => x.kind === 'installer').flatMap((x) => x.paths);
+  assert.ok(members.includes(H('Downloads\\one-setup.exe')), JSON.stringify(r));
+  assert.deepEqual(w.opened.filter((p) => !p.startsWith(H('Downloads'))), []);
+});
+
+test('D1: a step that would use the whole budget stops at its share, and only it is named', async () => {
+  const files = { [H('left\\a.bin')]: { size: 5000, mtimeMs: OLD } };
+  const w = slowDisk(files, { scope: ['C:\\'], budgetMs: 1000 });
+  const had = {};
+  const { budgetCheck } = require('../lib/scan/walk');
+  const scanners = only({});
+  scanners.caches = async (ctx) => {
+    const over = budgetCheck(ctx);
+    while (!over()) w.spend(10);
+    return { findings: [] };
+  };
+  for (const k of ['programs', 'leftovers', 'downloads', 'buildOutput', 'duplicates', 'largeFiles']) {
+    scanners[k] = async (ctx) => {
+      had[k] = !budgetCheck(ctx)();
+      w.spend(5);
+      return { findings: [] };
+    };
+  }
+  const r = await scanDisk(w.ctx, { scanners });
+  assert.deepEqual(had, { programs: true, leftovers: true, downloads: true, buildOutput: true, duplicates: true, largeFiles: true });
+  assert.match(r.notes[0], /^The time budget ran out, so these were not checked completely: caches\. /);
+  assert.ok(w.clock() < 500, String(w.clock()));
+  assert.deepEqual([w.ctx.budgetMs, w.ctx.scanStartedAt], [1000, 0], 'the budget of the scan is as it was');
+});
+
+test('D1: a query is not waited for much longer than the budget lasts', async () => {
+  const waits = [];
+  const answer = (cmd, args, opts) => {
+    waits.push(opts.timeoutMs);
+    return { stdout: '' };
+  };
+  const scanners = only({});
+  scanners.programs = async (ctx) => {
+    await ctx.exec.run('a', [], { timeoutMs: 600000 });
+    await ctx.exec.ps('b', { timeoutMs: 1000 });
+    return { findings: [] };
+  };
+  const w = slowDisk({}, { scope: ['C:\\'], budgetMs: 60000, exec: fakeExec(answer) });
+  scanners.system = async (ctx) => {
+    w.spend(1e6);
+    await ctx.exec.run('c', [], { timeoutMs: 600000 });
+    return { findings: [] };
+  };
+  const { exec } = w.ctx;
+  await scanDisk(w.ctx, { scanners });
+  assert.ok(waits[0] <= 30000 && waits[0] > 5000, String(waits));
+  assert.deepEqual(waits.slice(1), [1000, 5000]);
+  assert.equal(w.ctx.exec, exec);
+  // without a budget nothing is changed
+  waits.length = 0;
+  scanners.system = async () => ({ findings: [] });
+  await scanDisk(ctxFor({ exec: fakeExec(answer) }), { scanners });
+  assert.deepEqual(waits, [600000, 1000]);
+});
+
+test('D1: when there is no time left to compare real places, the duplicates are left out and it is said', async () => {
+  const w = slowDisk({ 'C:\\a': { size: 5, mtimeMs: OLD } }, { scope: ['C:\\'], budgetMs: 1000 });
+  const { promises } = w.ctx.fs;
+  promises.realpath = async (p) => { w.spend(4000); return p; };
+  const r = await scanDisk(w.ctx, { scanners: only({
+    caches: { findings: [f('cache', ['C:\\c1', 'C:\\c2', 'C:\\c3', 'C:\\c4'], { id: 'c' })] },
+    duplicates: { findings: [f('duplicate', ['C:\\d1'], { id: 'd', evidence: { kept: 'C:\\d2' } })] },
+  }) });
+  assert.deepEqual(ids(r), ['c']);
+  assert.equal(r.partial, true);
+  assert.ok(r.notes.some((x) => /^1 duplicate left out: the time budget ran out before/.test(x)), r.notes.join('|'));
+  assert.ok(w.clock() < 20000);
+});
+
+test('D1: old downloads stop at the budget and say so', async () => {
+  const files = {};
+  for (let i = 0; i < 600; i++) files[H(`Downloads\\s${i}.exe`)] = { size: 3 * MB, mtimeMs: OLD };
+  const { scanDownloadsDetailed } = require('../lib/scan/disk/downloads');
+  const cut = await scanDownloadsDetailed(ctxFor({ files, budgetMs: 1000, scanStartedAt: 0, clock: () => 5000 }));
+  assert.equal(cut.partial, true);
+  assert.ok(cut.findings.length > 0 && cut.findings.length < 600);
+  assert.ok(cut.notes.some((x) => /time budget ran out/.test(x)), cut.notes.join('|'));
+});
