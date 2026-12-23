@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": "Bash|PowerShell|Read|Write|Edit|NotebookEdit",
         "hooks": [
           {
             "type": "command",

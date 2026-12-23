@@ -9,7 +9,8 @@ pc-care has three parts.
 ## One run, step by step
 
 1. **Start.** A "run" is opened for your Claude Code session, with a scope (the drives or folders you named).
-   A run lasts until it is ended, and at most 12 hours. The guard is active only while a run is open.
+   A run lasts until it is ended, and at most 12 hours. The guard is active only while a run is open;
+   `act`, `restore`, `quarantine purge` and the antivirus scan always ask.
 2. **Scan.** The tool reads the computer and writes the findings into the run's folder. A scan changes nothing on
    your computer apart from pc-care's own files.
 3. **Report.** Claude shows you the report.

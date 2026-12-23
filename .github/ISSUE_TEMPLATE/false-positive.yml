@@ -1,6 +1,5 @@
 name: False positive
 description: pc-care flagged something legitimate
-labels: [false-positive]
 body:
   - type: markdown
     attributes:

@@ -329,7 +329,7 @@ test('E_CROSS_VOLUME when rename reports EXDEV; the file stays and nothing is re
   const { work, ctx } = setup(t);
   const src = path.join(work, 'f.txt');
   fs.writeFileSync(src, 'x');
-  const exdev = { ...fs, renameSync: (a, b) => { if (String(b).includes(RUN1)) throw Object.assign(new Error('cross-device'), { code: 'EXDEV' }); return fs.renameSync(a, b); } };
+  const exdev = { ...fs, renameSync: (a, b) => { if (a === src) throw Object.assign(new Error('cross-device'), { code: 'EXDEV' }); return fs.renameSync(a, b); } };
   assert.throws(() => q.quarantineItem({ src, runId: RUN1, findingId: 'f1', ctx: { ...ctx, fs: exdev } }), { code: 'E_CROSS_VOLUME' });
   assert.equal(fs.readFileSync(src, 'utf8'), 'x');
   assert.deepEqual(q.listQuarantine(ctx), []);
@@ -342,6 +342,88 @@ test('a failed manifest write rolls the move back', (t) => {
   const bad = { ...fs, renameSync: (a, b) => { if (String(b).endsWith('manifest.json')) throw new Error('disk full'); return fs.renameSync(a, b); } };
   assert.throws(() => q.quarantineItem({ src, runId: RUN1, findingId: 'f1', ctx: { ...ctx, fs: bad } }), /disk full/);
   assert.equal(fs.readFileSync(src, 'utf8'), 'x');
+});
+
+// the process ends at the rename of the item: `after` says whether that still happened
+const crashAt = (after) => ({
+  ...fs,
+  renameSync: (a, b) => {
+    if (String(b).endsWith('manifest.json')) return fs.renameSync(a, b);
+    if (after) fs.renameSync(a, b);
+    throw Object.assign(new Error('power cut'), { code: 'POWER' });
+  },
+  rmdirSync: () => {},
+});
+
+test('A7: the record is there before the move, so a crash right after it loses nothing', (t) => {
+  const { work, ctx } = setup(t);
+  const src = path.join(work, 'f.txt');
+  fs.writeFileSync(src, 'x');
+  const mf = path.join(work, '.pc-care-quarantine', RUN1, 'manifest.json');
+  let seen;
+  const peek = { ...fs, renameSync: (a, b) => { if (a === src) seen = JSON.parse(fs.readFileSync(mf, 'utf8')); return fs.renameSync(a, b); } };
+  q.quarantineItem({ src, runId: RUN1, findingId: 'f1', ctx: { ...ctx, fs: peek } });
+  assert.deepEqual([seen.length, seen[0].original, seen[0].moving], [1, src, true]);
+  assert.equal('moving' in JSON.parse(fs.readFileSync(mf, 'utf8'))[0], false);
+  // as a crash leaves it: moved, the record still marked
+  fs.writeFileSync(mf, JSON.stringify(seen));
+  assert.deepEqual(q.listQuarantine(ctx).map((b) => [b.runId, b.sizeBytes]), [[RUN1, 1]]);
+  assert.deepEqual(q.restore({ runId: RUN1, ctx }).restored, [src]);
+  assert.equal(fs.readFileSync(src, 'utf8'), 'x');
+});
+
+test('A7: a record whose move never happened is not an item, and does not hide the others', (t) => {
+  const { work, ctx } = setup(t);
+  const [a, b] = ['a.txt', 'b.txt'].map((n) => path.join(work, n));
+  for (const f of [a, b]) fs.writeFileSync(f, 'xy');
+  q.quarantineItem({ src: a, runId: RUN1, findingId: 'fa', ctx });
+  const batch = path.join(work, '.pc-care-quarantine', RUN1);
+  const mf = path.join(batch, 'manifest.json');
+  const entries = JSON.parse(fs.readFileSync(mf, 'utf8'));
+  fs.writeFileSync(mf, JSON.stringify([...entries, { ...entries[0], findingId: 'fb', original: b, stored: path.join(batch, 'fb', 'b.txt'), moving: true }]));
+  assert.equal(q.listQuarantine(ctx)[0].sizeBytes, 2);
+  assert.deepEqual(q.quarantinedOf({ runId: RUN1, findingId: 'fb', ctx }), []);
+  const r = q.restore({ runId: RUN1, ctx });
+  assert.deepEqual([r.restored, r.failed], [[a], []]);
+  assert.equal(fs.readFileSync(b, 'utf8'), 'xy');
+  assert.deepEqual(q.listQuarantine(ctx), []);
+  assert.equal(fs.existsSync(batch), false);
+});
+
+test('R3: a record left by a crash before the move goes when the same item is moved later', (t) => {
+  const { work, ctx } = setup(t);
+  const src = path.join(work, 'f.txt');
+  fs.writeFileSync(src, 'xy');
+  const batch = path.join(work, '.pc-care-quarantine', RUN1);
+  fs.mkdirSync(batch, { recursive: true });
+  const stale = { findingId: 'f1', original: src, stored: path.join(batch, 'f1', 'f.txt'), sizeBytes: 2, movedAt: NOW.toISOString(), moving: true };
+  fs.writeFileSync(path.join(batch, 'manifest.json'), JSON.stringify([stale]));
+  q.quarantineItem({ src, runId: RUN1, findingId: 'f1', ctx });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(batch, 'manifest.json'), 'utf8')).length, 1);
+  assert.equal(q.listQuarantine(ctx)[0].sizeBytes, 2);
+  const r = q.restore({ runId: RUN1, ctx });
+  assert.deepEqual([r.restored, r.failed], [[src], []]);
+});
+
+test('A7: a failed move takes its record back and keeps the earlier ones', (t) => {
+  const { work, ctx } = setup(t);
+  const [a, b] = ['a.txt', 'b.txt'].map((n) => path.join(work, n));
+  for (const f of [a, b]) fs.writeFileSync(f, 'xy');
+  q.quarantineItem({ src: a, runId: RUN1, findingId: 'fa', ctx });
+  assert.throws(() => q.quarantineItem({ src: b, runId: RUN1, findingId: 'fb', ctx: { ...ctx, fs: crashAt(false) } }), { code: 'POWER' });
+  const mf = path.join(work, '.pc-care-quarantine', RUN1, 'manifest.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(mf, 'utf8')).map((e) => e.findingId), ['fa']);
+  assert.equal(fs.readFileSync(b, 'utf8'), 'xy');
+});
+
+test('A7: purge deletes the manifest last, so what is left after a failure can still be put back', (t) => {
+  const { work, ctx } = setup(t);
+  const src = path.join(work, 'f.txt');
+  fs.writeFileSync(src, 'x');
+  q.quarantineItem({ src, runId: RUN1, findingId: 'zz', ctx });
+  const stuck = { ...fs, unlinkSync: (p) => { if (String(p).endsWith('f.txt')) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return fs.unlinkSync(p); } };
+  assert.deepEqual(q.purge({ runId: RUN1, ctx: { ...ctx, fs: stuck } }).failed, [{ runId: RUN1, reason: 'EBUSY' }]);
+  assert.deepEqual(q.restore({ runId: RUN1, ctx }).restored, [src]);
 });
 
 test('quarantineItem validates ids, refuses a missing source and the quarantine itself', (t) => {

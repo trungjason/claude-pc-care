@@ -1,0 +1,7 @@
+# LF in every checkout, Windows too: tests compare text files to the letter.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.zip binary

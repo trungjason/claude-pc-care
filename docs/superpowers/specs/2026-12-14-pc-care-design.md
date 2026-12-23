@@ -90,8 +90,8 @@ hook does nothing, so the plugin does not interfere with normal development work
 
 ### 6.2 The guard hook
 
-A `PreToolUse` hook (Node, `matcher: "*"`, same pattern as `claude-credit-guard`) inspects
-`Bash`, `PowerShell`, `Write`, `Edit`, and `Read` tool calls during an active run:
+A `PreToolUse` hook (Node, `matcher: "Bash|PowerShell|Read|Write|Edit|NotebookEdit"`) inspects
+these tool calls during an active run:
 
 1. **Destructive actions only through the package.** Shell commands that delete, move, kill,
    uninstall or change autostart/services/registry/firewall (`rm`, `del`, `rd`, `Remove-Item`,
@@ -105,7 +105,9 @@ A `PreToolUse` hook (Node, `matcher: "*"`, same pattern as `claude-credit-guard`
    so only `pc-care plan approve` can write a plan. The hook answers **ask** for every
    `pc-care act` call, and the permission prompt's reason lists the items and total size, so the
    user confirms the plan in Claude Code's own prompt, not only in chat. *(Designer's call: a
-   Claude-run CLI cannot prove the user chose; the native prompt can.)*
+   Claude-run CLI cannot prove the user chose; the native prompt can.)* `act`, `restore` and
+   `quarantine purge` ask with or without an open run. The prompt describes the state before the line
+   runs, so on a line with another pc-care command they are denied: each runs on its own.
 3. **Protected paths, always.** Even through `pc-care act`, these are refused: OS directories
    (`C:\Windows`, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/boot`), `/Library` and
    `~/Library` except their `Caches` and `Logs` subfolders, `C:\Program Files*` except (a) an
@@ -179,7 +181,7 @@ script path, not by the word `pc-care`.
    Start a run.
 2. Run scanners (read-only). Show progress; large drives can take minutes.
 3. Present the tiered report (below). Explain anything in 🟡/🟠 in one line each.
-4. User picks. Approve plan. Act. Re-measure free space and report two numbers:
+4. User picks. Approve plan. Act. Report two numbers, bytes really deleted plus the measured gain of tools:
    **"Freed now"** (native-clean, emptied bins, permanent deletes) and **"Held in quarantine"**.
 5. Offer: "Empty this run's quarantine now, or keep it as a safety net?" (user's choice, A).
    Emptying is its own `act` with its own permission prompt.

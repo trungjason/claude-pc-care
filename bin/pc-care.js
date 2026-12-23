@@ -22,17 +22,18 @@ Commands:
   --version               Print the pc-care version
 `;
 
-// One line per subcommand; each module exports async (args, io) -> exit code.
+// One line per subcommand; each module exports async (args, io) -> exit code. Loaded when it is called: the hook runs
+// before every tool call it is registered for.
 const COMMANDS = {
-  run: require('../lib/cli/run'),
-  quarantine: require('../lib/cli/quarantine'),
-  restore: require('../lib/cli/restore'),
-  scan: require('../lib/cli/scan'),
-  report: require('../lib/cli/report'),
-  plan: require('../lib/cli/plan'),
-  act: require('../lib/cli/act'),
-  evidence: require('../lib/cli/evidence'),
-  hook: require('../lib/cli/hook'), // internal PreToolUse entry point; deliberately not in USAGE
+  run: () => require('../lib/cli/run'),
+  quarantine: () => require('../lib/cli/quarantine'),
+  restore: () => require('../lib/cli/restore'),
+  scan: () => require('../lib/cli/scan'),
+  report: () => require('../lib/cli/report'),
+  plan: () => require('../lib/cli/plan'),
+  act: () => require('../lib/cli/act'),
+  evidence: () => require('../lib/cli/evidence'),
+  hook: () => require('../lib/cli/hook'), // internal PreToolUse entry point; deliberately not in USAGE
 };
 
 function version() {
@@ -47,7 +48,7 @@ async function main(argv, io) {
     io.stdout.write(version() + '\n');
     return 0;
   }
-  if (Object.hasOwn(COMMANDS, cmd)) return COMMANDS[cmd](rest, io);
+  if (Object.hasOwn(COMMANDS, cmd)) return COMMANDS[cmd]()(rest, io);
   io.stderr.write(USAGE);
   return 2;
 }
