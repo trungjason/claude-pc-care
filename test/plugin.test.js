@@ -4,7 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { main } = require('../bin/pc-care');
+const { startRun } = require('../lib/runs');
 const { tmpHome } = require('./helpers/tmp');
 
 const ROOT = path.join(__dirname, '..');
@@ -63,11 +65,34 @@ test('tmpHome creates a fresh directory and sets PC_CARE_HOME', () => {
   assert.notEqual(tmpHome(), a);
 });
 
-test('hooks.json: one PreToolUse hook on every tool, run through node with a 10 s timeout', () => {
+test('hooks.json: one PreToolUse hook on the tools the guard judges, run through node with a 10 s timeout', () => {
   const h = readJson('hooks', 'hooks.json');
   assert.deepEqual(Object.keys(h.hooks), ['PreToolUse']);
   assert.deepEqual(h.hooks.PreToolUse, [{
-    matcher: '*',
+    matcher: 'Bash|PowerShell|Read|Write|Edit|NotebookEdit',
     hooks: [{ type: 'command', command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js', 'hook'], timeout: 10 }],
   }]);
+});
+
+// What a start of the CLI loads, seen from a process of its own.
+function loaded(args, input, env) {
+  const cli = path.join(ROOT, 'bin', 'pc-care.js');
+  const code = `process.on('exit', () => process.stderr.write(JSON.stringify(Object.keys(require.cache))));
+    process.argv.splice(1, 0, ${JSON.stringify(cli)});
+    require(${JSON.stringify(cli)}).main(process.argv.slice(2), { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, env: process.env });`;
+  const r = spawnSync(process.execPath, ['-e', code, ...args], { input, env: { ...process.env, ...env }, encoding: 'utf8' });
+  return { out: r.stdout, files: JSON.parse(r.stderr).map((f) => path.relative(ROOT, f).replace(/\\/g, '/')) };
+}
+
+test('A6: the hook loads the guard only when a run is open or pc-care is named', (t) => {
+  const env = { PC_CARE_HOME: tmpHome(t) };
+  const hook = (session_id, command) => loaded(['hook'], JSON.stringify({ session_id, tool_name: 'Bash', tool_input: { command } }), env);
+  const idle = hook('s1', 'ls');
+  assert.equal(idle.out, '');
+  assert.deepEqual(idle.files.filter((f) => /guard|scan|act\.js|plan\.js/.test(f)), []);
+  assert.ok(idle.files.length <= 5, idle.files.join(', '));
+  assert.match(hook('s1', 'node bin/pc-care.js act --session s1').out, /"ask"/);
+  startRun({ env, sessionId: 's1', skill: 'disk-cleanup', scope: [], now: new Date() });
+  assert.match(hook('s1', 'rm x').out, /"deny"/);
+  assert.equal(hook('s2', 'rm x').out, '');
 });
