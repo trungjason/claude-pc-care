@@ -333,3 +333,16 @@ test('a tier pick or a roll-up id never turns a skipped item into delete-permane
   for (const sel of ['tier:check', 'roll1', 'alt']) assert.deepEqual(approve([sel]).items.map((i) => i.action), [Q], sel);
   assert.throws(() => approve(['roll1@delete-permanent']), /cannot take an @action/);
 });
+
+test('B8: linux: the plan says that a file moved within a memory file system is lost with a restart', () => {
+  const TMPFS = 0x01021994;
+  const fs = { statSync: () => ({}), statfsSync: (p) => ({ type: p.startsWith('/tmp') ? TMPFS : 0xef53 }) };
+  const plan = (p, type = 'quarantine-file') => ({ items: [{ action: { type, reversible: true, path: p }, paths: [p], title: 't', sizeBytes: 1 }] });
+  for (const type of ['quarantine-file', 'quarantine']) {
+    assert.match(summarizePlan(plan('/tmp/a', type), { platform: 'linux', fs }), /held in memory.*a restart of the PC loses it/, type);
+    assert.doesNotMatch(summarizePlan(plan('/home/a/a', type), { platform: 'linux', fs }), /memory/, type);
+  }
+  assert.doesNotMatch(summarizePlan(plan('/tmp/a'), { platform: 'darwin', fs }), /memory/);
+  assert.doesNotMatch(summarizePlan(plan('/tmp/a', 'stop-process'), { platform: 'linux', fs }), /memory/);
+  assert.doesNotMatch(summarizePlan(plan('/tmp/a'), { platform: 'linux', fs: { statSync: fs.statSync, statfsSync: () => { throw new Error('x'); } } }), /memory/);
+});

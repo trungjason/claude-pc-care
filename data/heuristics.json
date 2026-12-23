@@ -9,6 +9,13 @@
       "behaviour": true
     },
     {
+      "id": "av-test-file",
+      "weight": "weak",
+      "reason": "Your antivirus found the EICAR test file, which it reports on purpose",
+      "innocent": "a harmless test file for checking antivirus software",
+      "behaviour": true
+    },
+    {
       "id": "invalid-signature",
       "weight": "strong",
       "reason": "Its signature does not match the file or is explicitly distrusted",
@@ -50,7 +57,7 @@
     {
       "id": "untrusted-signature",
       "weight": "weak",
-      "reason": "It is signed with a certificate Windows doesn't trust (expired or self-made)",
+      "reason": "It is signed with a certificate the system doesn't trust (expired or self-made)",
       "innocent": "an old program, or a tool signed by its own developer or your company"
     },
     {
@@ -108,7 +115,7 @@
       "id": "unpackaged-in-temp",
       "weight": "weak",
       "reason": "It belongs to no installed package and runs from a temporary folder",
-      "innocent": "something you built or unpacked there yourself"
+      "innocent": "something you built or unpacked there yourself, or an AppImage, which runs from such a folder"
     },
     {
       "id": "changed-after-start",

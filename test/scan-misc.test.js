@@ -736,7 +736,7 @@ test('docker (Linux): reclaimable images and build cache are two irreversible na
   assert.ok(img.reasons.some((r) => /built yourself/i.test(r) && /nowhere else/i.test(r)), 'says locally built images go too');
   assert.ok(cache.reasons.every((r) => !/nowhere else/i.test(r)));
   // volumes and containers are never offered; only the two read-only commands ran
-  assert.deepEqual(exec.calls.map((c) => c.key), [CTX_KEY, DF_KEY, INFO_KEY]);
+  assert.deepEqual(exec.calls.map((c) => c.key), [CTX_KEY, INFO_KEY, DF_KEY]);
   // act can run it by naming its id, and a tier pick does not take an irreversible action
   const byId = new Map(found.map((f) => [f.id, f]));
   assert.equal(evaluateSelection(img, img.id, byId).allowed, true);

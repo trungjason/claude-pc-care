@@ -1494,3 +1494,36 @@ test('S4: a path on another computer does not switch off the check of the files 
   const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
   assert.equal((await run(`-File ${SHARE}a.ps1`, { execute: pwsh, files: { [pwsh]: 'x' } })).off, true);
 });
+
+test('B3: the record of an action says when it was done in part or could not be confirmed', async (t) => {
+  const flags = (s) => { const x = s.logged().find((l) => l.outcome === 'done'); return [x.partial, x.unconfirmed]; };
+  const [a, b] = [{ pid: 1001, path: EVIL }, { pid: 1002, path: EVIL }];
+  const stop = async (now, onSignal) => {
+    const w = stopWorld(t, now, onSignal ? { onSignal } : {});
+    assert.deepEqual((await w.stop(EVIL, [a, b])).done, ['f1']);
+    return flags(w.s);
+  };
+  assert.deepEqual(await stop([a, b]), [undefined, undefined]);
+  assert.deepEqual(await stop([a, { ...b, at: LATER }]), [true, undefined]);
+  assert.deepEqual(await stop([a]), [undefined, undefined], 'one that had ended by itself is not left running');
+  // switched off: one of two, then one that cannot be read back
+  const m = windows({ runKeys: [runKey('a'), runKey('b', EVIL, 'HKLM')] });
+  const two = setup(t, 'win32', { exec: m.exec, fs: diskFs({ [EVIL]: 'x' }) });
+  const entries = [...(await offered(two.ctx, 'a')).entries, ...(await offered(two.ctx, 'b')).entries];
+  await two.go(two.finding('f1', [EVIL], [{ type: 'disable-autostart', reversible: true, entries }]));
+  assert.deepEqual(flags(two), [true, undefined]);
+  const w = windows({ runKeys: [runKey()] });
+  const whole = await autostart(t, w, 'x9');
+  await whole.off();
+  assert.deepEqual(flags(whole), [undefined, undefined]);
+  const v = windows({ runKeys: [runKey()] });
+  v.blind = true;
+  const blind = await autostart(t, v, 'x9');
+  await blind.off();
+  assert.deepEqual(flags(blind), [undefined, true]);
+});
+
+test('B2, B3: an app that went to quarantine is recorded as that, not as an uninstaller that was started', async (t) => {
+  const app = await uninstall(t, un({ kind: 'app-bundle' }), { platform: 'darwin', file: '/Applications/Invented.app/Contents/MacOS/Invented' });
+  assert.equal(app.s.logged()[0].kind, 'app-bundle');
+});

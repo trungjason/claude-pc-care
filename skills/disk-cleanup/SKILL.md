@@ -44,7 +44,7 @@ node "${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js" run start --session ${CLAUDE_SESSION
 
 Note the run id it prints. A run already open in this session is ended by this: the new one has no findings, and items already held stay under the old id (`quarantine list` shows them). No command adds a folder to a run: a wider scope means a new `run start` and a new scan.
 
-If it also prints `Old quarantine:` lines (kept 30 days or more), list them with their sizes and offer to empty them before going on. Only on a clear yes, for each one:
+If it also prints `Old quarantine:` lines (kept 30 days or more), list them with their sizes and offer to empty them before going on. Emptying cannot be undone; a line with `(from a security check)` holds suspicious files a security run took away, so say that too. Only on a clear yes, for each one:
 
 ```
 node "${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js" quarantine purge --run <run-id>

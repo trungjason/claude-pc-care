@@ -68,8 +68,10 @@ node bin/pc-care.js quarantine purge --older-than 30d
 ```
 
 - `restore` puts items back. If something new is now at the old place, the item comes back under a new name.
-- What a security run took away comes back only when you name its finding id.
-- `quarantine purge` deletes for good.
+- What a security run took away comes back only when you name its finding id. Its file and its startup entries come
+  back together.
+- `quarantine purge` deletes for good, also what is marked "(from a security check)" in the list.
+- On Linux, a file quarantined from a folder kept in memory (often `/tmp`) is lost at the next restart; the plan says so.
 - Restore or empty the quarantine before you uninstall the plugin: the commands go with it, the files stay.
 
 Right before it acts, pc-care looks again. A temporary file that was used since the scan is skipped (`changed`), and a

@@ -20,7 +20,7 @@ Exit codes: `0` fine, `1` something failed or was refused, `2` unknown command.
 | `plan show --session <id>` | Shows the plan. |
 | `act --session <id>` | Carries out the approved plan, once. In Claude Code it has to be a command of its own, not on one line with `plan approve`. |
 | `evidence <finding-id> --session <id>` | Writes what is known about a security finding, with drafts. Nothing is sent. Also works after the run ended or expired. |
-| `quarantine list` | Lists quarantined batches with size, place and date. |
+| `quarantine list` | Lists quarantined batches with size, place and date, and which hold something "(from a security check)". |
 | `quarantine purge --run <run-id>` | Deletes one batch for good. |
 | `quarantine purge --older-than <n>d` | Deletes batches older than `n` days (1 or more), for good. Give exactly one of `--run` and `--older-than`. |
 | `restore <run-id> [finding-id ...]` | Puts quarantined items back and switches startup entries on again. Without ids, what a security run took away stays away. |

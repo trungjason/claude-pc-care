@@ -453,7 +453,7 @@ test('an untrusted certificate and a mismatched path are weak signs and never cl
   const r = await world({ procs: [proc(file)], sigs: { [file]: { status: 'untrusted', signer: 'Microsoft Windows' } } });
   const f = byPath(r, file);
   assert.equal(f.severity, 'look');
-  assert.match(f.reasons.join(' '), /certificate Windows doesn't trust/);
+  assert.match(f.reasons.join(' '), /certificate the system doesn't trust/);
   assert.doesNotMatch(renderSecurity(r), /signed by Microsoft/i);
   const m = await world({ procs: [proc(file, { pathMismatch: true })], entries: [auto(file)], sigs: { [file]: MS } });
   assert.equal(byPath(m, file).severity, 'look');
@@ -1071,11 +1071,11 @@ test('an invalid signature on a startup program is one fact with its own words',
   assert.equal(byPath(await world({ entries: [auto(drop)], sigs: { [drop]: { status: 'invalid' } } }), drop).severity, 'likely');
 });
 
-test('only a signed or machine-wide install lowers likely', async () => {
+test('a machine-wide install lowers likely, and since B5 also one for a single user', async () => {
   const dir = H('AppData\\Local\\OpenTool');
   const file = `${dir}\\opentool.exe`;
   const run = async (over) => byPath(await world({ entries: [auto(file)], sigs: { [file]: UNSIGNED }, programs: [installed('OpenTool', dir, over)] }), file).severity;
-  assert.equal(await run({}), 'likely');
+  assert.equal(await run({}), 'suspicious');
   assert.equal(await run({ machine: true }), 'suspicious');
 });
 
@@ -1379,4 +1379,134 @@ test('I1: a finding notes what its file was like when it was scanned', async () 
   const { fileState } = byPath(r, file).evidence;
   assert.deepEqual([fileState.size, fileState.mtimeMs], [1, at]);
   assert.deepEqual(Object.keys(fileState).filter((k) => !['size', 'mtimeMs', 'ctimeMs', 'birthtimeMs', 'ino'].includes(k)), []);
+});
+
+// ---------------------------------------------------------------- the final fix wave
+
+// A Linux PC. `loose`: files that belong to no package.
+const linux = (given, loose = []) => world({
+  sigs: Object.fromEntries(loose.map((p) => [p, { status: 'unknown', reason: 'not-packaged' }])), ...given,
+  ctxOver: { platform: 'linux', home: '/home/a', env: {}, fs: memFs(Object.fromEntries((given.disk || loose).map((p) => [p, 1]))), scope: ['/'] },
+});
+const lproc = (file, over = {}) => ({ pid: nextPid++, ppid: null, name: path.posix.basename(file), path: file, commandLine: file, user: 'a', startedAt: STARTED, ...over });
+const cron = (file, over = {}) => ({ kind: 'cron', name: 'crontab line 3', location: 'crontab', command: file, path: file, enabled: true, reenable: { kind: 'cron' }, ...over });
+const PACKAGED = signed('package:x');
+
+test('B1: linux: a program of no package that runs, listens or starts by itself is named once and never reads as all clear', async () => {
+  const worker = '/home/a/.config/.sysupd/worker';
+  const p = lproc(worker);
+  for (const [what, given] of [
+    ['all three', { procs: [p], ports: [listen(p)], entries: [cron(worker)] }], ['running', { procs: [p] }], ['starting', { entries: [cron(worker)] }],
+  ]) {
+    const r = await linux(given, [worker]);
+    assert.deepEqual(r.findings, [], what);
+    assert.equal(r.partial, true, what);
+    assert.deepEqual(notChecked(r), ['worker'], what);
+    assert.equal(r.notes.filter((n) => n.includes('worker')).length, 1, what);
+    assert.ok(note(r, /1 program that runs, listens or starts by itself .*no package.*: worker\./), r.notes.join('|'));
+    assert.doesNotMatch(renderSecurity(r), /^No findings\.$/m, what);
+  }
+  // also a script that starts by itself
+  const script = '/home/a/.config/.sysupd/worker.sh';
+  assert.deepEqual(notChecked(await linux({ entries: [cron(script)] }, [script])), ['worker.sh']);
+  // a package's own program is accounted for, and what is a finding is not said twice
+  const own = lproc('/usr/bin/own');
+  const quiet = await linux({ procs: [own], sigs: { [own.path]: PACKAGED }, disk: [own.path] });
+  assert.deepEqual([quiet.notes, quiet.partial], [[], false]);
+  const found = await linux({ procs: [lproc('/tmp/a')] }, ['/tmp/a']);
+  assert.equal(found.findings.length, 1);
+  assert.deepEqual(notChecked(found), []);
+});
+
+test('B1: a running interpreter or shell given a script that was not judged is counted', async () => {
+  const cases = [
+    [proc('C:\\Python\\python.exe', { commandLine: `python ${H('AppData\\Local\\Temp\\job.py')}` }), DEV],
+    [proc('C:\\Python\\python3.12.exe', { commandLine: `"C:\\Python\\python3.12.exe" -u "${H('My Files\\job.py')}" --x` }), DEV],
+    [proc('C:\\Python\\python.exe', { commandLine: 'python -W ignore job' }), DEV],
+    [proc('C:\\node\\node.exe', { commandLine: 'node server.mjs' }), DEV],
+    [proc(`${SYS}cmd.exe`, { commandLine: `cmd /c ${H('x.bat')}` }), MS],
+    [proc('C:\\Git\\bash.exe', { commandLine: 'bash.exe /tmp/job' }), DEV],
+  ];
+  for (const [p, s] of cases) {
+    const r = await world({ procs: [p], sigs: { [p.path]: s } });
+    assert.ok(note(r, /1 running script host given a command that was not judged/), `${p.commandLine}: ${r.notes.join('|')}`);
+    assert.equal(r.notChecked.find((x) => /not judged/.test(x.why)).pid, p.pid);
+    assert.equal(r.partial, true);
+  }
+  for (const [file, commandLine, over] of [
+    ['/usr/bin/bash', 'bash /tmp/job.sh'], ['/usr/bin/bash', 'bash -e /tmp/job'], ['/usr/bin/bash', '/bin/bash /tmp/job', { name: 'job' }], ['/usr/bin/dash', 'sh -c /home/a/job.sh'], ['/usr/bin/fish', 'fish /tmp/job'],
+    ['/usr/bin/python3.12', 'python3 /home/a/job.py'], ['/usr/bin/osascript', 'osascript /tmp/job.scpt'],
+  ]) {
+    const p = lproc(file, { commandLine, ...over });
+    const r = await linux({ procs: [p], sigs: { [file]: PACKAGED }, disk: [file] });
+    assert.ok(note(r, /1 running script host given a command that was not judged/), `${commandLine}: ${r.notes.join('|')}`);
+    assert.equal(r.partial, true);
+  }
+});
+
+test('B1: interpreters and shells without a script, pc-care itself and scripts of the system are not counted', async () => {
+  const self = process.argv[1].replace(/\\/g, '/');
+  for (const p of [
+    proc('C:\\Python\\python.exe', { commandLine: 'python' }), proc('C:\\Python\\python.exe', { commandLine: 'python -m http.server' }), proc('C:\\Python\\python.exe', { commandLine: 'python -W ignore -m http.server' }), proc('C:\\node\\node.exe', { commandLine: 'node --version' }),
+    proc(`${SYS}cmd.exe`, { commandLine: 'cmd /k' }), proc(`${SYS}conhost.exe`, { commandLine: `${SYS}conhost.exe 0x4` }), proc('C:\\Git\\bash.exe', { commandLine: 'bash.exe --login -i' }),
+    proc(`${SYS}cmd.exe`, { commandLine: `cmd /c ${SYS}winrm.cmd` }), proc('C:\\node\\node.exe', { pid: process.pid, commandLine: 'node C:/x/pc-care.js scan security' }),
+    proc('C:\\Git\\bash.exe', { commandLine: `bash.exe -c 'node "${self}" scan security'` }),
+  ]) {
+    const r = await world({ procs: [p], sigs: { [p.path]: MS } });
+    assert.deepEqual([r.notes, r.partial], [[], false], p.commandLine);
+  }
+  for (const commandLine of ['-bash', '/usr/bin/python3 /usr/bin/networkd-dispatcher --run-startup-triggers', '/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal']) {
+    const p = lproc(commandLine.includes('python') ? '/usr/bin/python3' : '/usr/bin/bash', { commandLine });
+    const r = await linux({ procs: [p], sigs: { [p.path]: PACKAGED }, disk: [p.path] });
+    assert.deepEqual([r.notes, r.partial], [[], false], commandLine);
+  }
+});
+
+test('B5: registered for one user, and only unsigned, in its place and starting by itself: suspicious; anything more, or nobody\'s program: likely', async () => {
+  const dir = H('AppData\\Local\\OpenTool');
+  const file = `${dir}\\opentool.exe`;
+  const run = async (more = {}, s = UNSIGNED) => byPath(await world({ entries: [auto(file)], sigs: { [file]: s }, programs: [installed('OpenTool', dir)], ...more }), file).severity;
+  assert.equal(await run(), 'suspicious');
+  assert.equal(await run({ programs: [] }), 'likely');
+  assert.equal(await run({}, { status: 'invalid' }), 'likely');
+  assert.equal(await run({ recent: [{ type: 'executable', path: file, name: 'opentool.exe', createdAt: STARTED, sizeBytes: 1 }] }), 'likely');
+});
+
+test('B6: linux: a running AppImage has one sign, not two, and the explanation names AppImages', async () => {
+  const mount = '/tmp/.mount_ToolAbCdEf/usr/bin/tool';
+  const r = await linux({ procs: [lproc(mount)] }, [mount]);
+  assert.deepEqual(r.findings.map((f) => [f.severity, ...ids(f)]), [['look', 'unpackaged-in-temp']]);
+  assert.match(r.findings[0].innocent, /AppImage/);
+  // only the mount itself
+  for (const file of ['/tmp/.mounted/tool', '/tmp/x/.mount_a/tool']) assert.equal((await linux({ procs: [lproc(file)] }, [file])).findings[0].severity, 'suspicious', file);
+});
+
+test('B6: what is said about an untrusted certificate fits every system', async () => {
+  const file = '/opt/x/tool';
+  const r = await world({
+    ctxOver: { platform: 'darwin', home: '/h', env: {}, fs: memFs({ [file]: 1 }), scope: ['/'] }, procs: [lproc(file)], sigs: { [file]: { status: 'untrusted', signer: 'Me' } },
+  });
+  assert.deepEqual(ids(r.findings[0]), ['untrusted-signature']);
+  assert.match(renderSecurity(r), /certificate the system doesn't trust/);
+  assert.doesNotMatch(renderSecurity(r), /Windows/);
+});
+
+test('C1: the antivirus test file is worth a look, never likely, and there is nothing to do about it', async () => {
+  const file = H('Downloads\\test.com');
+  const at = (name, over) => ({ id: name, name, at: STARTED, ...over });
+  for (const name of ['Virus:DOS/EICAR_Test_File', 'Eicar-Test-Signature', 'Win.Test.EICAR_HDB-1']) {
+    const r = await world({ detections: [at(name, { path: file })], sigs: { [file]: UNSIGNED }, files: { [file]: 1 }, recent: [{ type: 'executable', path: file, name: 'test.com', createdAt: STARTED, sizeBytes: 1 }] });
+    const f = byPath(r, file);
+    assert.equal(f.severity, 'look', name);
+    assert.match(`${f.reasons.join(' ')} ${f.innocent}`, /a harmless test file for checking antivirus software/);
+    const active = await world({ detections: [at(name, { active: true })], files: {} });
+    assert.equal(active.findings[0].severity, 'look', name);
+    assert.match(active.findings[0].instructions, /harmless test file/);
+    assert.doesNotMatch(renderSecurity(active), /password|disconnect|Likely malicious/i);
+  }
+  // signs of its own still count, a real detection beside it too
+  const strong = await world({ detections: [at('EICAR', { path: file })], entries: [auto(file)], sigs: { [file]: UNSIGNED } });
+  assert.equal(byPath(strong, file).severity, 'suspicious');
+  const both = await world({ detections: [at('EICAR', { path: file }), at('Trojan:Win32/Invented', { path: file })], files: { [file]: 1 } });
+  assert.equal(byPath(both, file).severity, 'likely');
 });

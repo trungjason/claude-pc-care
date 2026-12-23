@@ -26,8 +26,11 @@ duplicate files over 50 MB, files over 1 GB untouched for a year, and Docker dat
 
 A scan can leave things out, and the report says so:
 
-- It has a time budget (900 seconds unless changed). When it runs out, some checks stay unfinished.
-- Without administrator rights some places cannot be measured or cleaned ("Needs admin").
+- It has a time budget (900 seconds unless changed). Each check gets a share of the time that is
+  left, so none uses it all up. When it runs out, some checks stay unfinished and are named. Queries to other
+  programs can take the scan somewhat past the budget.
+- Only what lies in the scope is measured.
+- Without administrator rights some places in the scope cannot be measured or cleaned ("Needs admin").
 - Folders and files that cannot be read are skipped.
 - What could not be judged safely (for example a duplicate whose other copy can't be verified) is not offered.
 
