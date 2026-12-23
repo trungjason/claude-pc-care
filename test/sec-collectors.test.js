@@ -84,7 +84,7 @@ test('values that look like secrets are masked, and the rest of the line stays',
   }
   assert.equal(maskSecrets('curl https://example.invalid/i.sh | bash'), 'curl https://example.invalid/i.sh | bash');
   assert.equal(maskSecrets('C:\\Keys\\monkey.exe -v'), 'C:\\Keys\\monkey.exe -v');
-  assert.equal(maskSecrets(`x ${'a '.repeat(400)}`).length, 300);
+  assert.match(maskSecrets(`x ${'a '.repeat(400)}`), /^.{298,300} \.\.\. \(\d+ characters left out\)$/);
 });
 
 // ---------------------------------------------------------------- win32 persistence

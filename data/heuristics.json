@@ -271,7 +271,11 @@
     "sh",
     "jar",
     "rb",
-    "pl"
+    "pl",
+    "php",
+    "ahk",
+    "au3",
+    "lua"
   ],
   "udpNotServices": {
     "ephemeralFrom": { "win32": 49152, "darwin": 49152, "linux": 32768 },

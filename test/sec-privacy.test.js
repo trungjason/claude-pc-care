@@ -33,7 +33,7 @@ test('I1/I2: every way of writing a secret is masked, and ordinary commands stay
   const leaked = SECRETS.filter((line) => maskSecrets(line).includes(S));
   assert.deepEqual(leaked.map((l) => [l, maskSecrets(l)]), []);
   assert.deepEqual(ORDINARY.map((l) => maskSecrets(l)), ORDINARY);
-  assert.equal(maskSecrets(`x ${'a '.repeat(400)}`).length, 300);
+  assert.match(maskSecrets(`x ${'a '.repeat(400)}`), /^.{298,300} \.\.\. \(\d+ characters left out\)$/);
   assert.ok(!maskSecrets(`app --token two words ${S}`, { flat: true }).includes(S), 'a flat argument list is masked to its end');
 });
 

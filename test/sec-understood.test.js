@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { maskSecrets, maskArgs, maskText } = require('../lib/mask');
+const { showText } = require('../lib/text');
 const { winCommand, winParts, posixLine, posixProgram } = require('../lib/scan/security/command');
 
 const S = 'Zq9SECRET';
@@ -51,7 +52,7 @@ test('B1: what is shown instead', () => {
     ['app 1234567', 'app ***'],
     ['cmd /c "echo hello && C:\\x\\a.bat"', 'cmd /c "echo *** && C:\\x\\a.bat"'],
   ]) assert.equal(maskSecrets(line), want, line);
-  assert.equal(maskSecrets(`x ${'a '.repeat(400)}`).length, 300);
+  assert.match(maskSecrets(`x ${'a '.repeat(400)}`), /^.{298,300} \.\.\. \(\d+ characters left out\)$/);
 });
 
 test('B1: a label (an extension name, a hosts line) is text, not a command', () => {
@@ -171,6 +172,34 @@ test('C4: svchost group names are shown only for the system\'s own svchost', () 
   for (const line of ['%SystemRoot%\\system32\\svchost.exe -k netsvcs -s Schedule', 'C:\\WINDOWS\\SysWOW64\\svchost.exe -k imgsvc', '"C:\\Windows\\System32\\svchost.exe" -k netsvcs']) {
     assert.equal(maskSecrets(line), line);
   }
+});
+
+test('S1: white space and invisible characters are collapsed before a command is judged and measured', () => {
+  const kinds = [' ', '\t', '\n', '\u00a0', '\u2003', '\u3000', '\u2028', '\u0085', '\u200b', '\u2060', '\u3164', '\u2800', '\u115f', '\ufe0f', '\u034f', '\u00ad'];
+  for (const k of kinds) {
+    const pad = ` ${k.repeat(5000)} `;
+    const code = k.codePointAt(0).toString(16);
+    assert.equal(maskSecrets(`C:\\x\\a.exe${pad}C:\\y\\b.exe`), 'C:\\x\\a.exe C:\\y\\b.exe', code);
+    assert.equal(maskArgs(['C:\\x\\a.exe', `--title=C:\\a${pad}b.txt`, 'C:\\y\\b.js']), 'C:\\x\\a.exe --title=C:\\a b.txt C:\\y\\b.js', code);
+    assert.equal(maskText(`My${pad}Name`), 'My Name', code);
+  }
+  assert.ok(!maskSecrets(`app --pass\u200bword ${S}`).includes(S));
+});
+
+test('S1: a cut is marked with the number of characters left out, at every limit', () => {
+  const left = (text) => Number((/ \.\.\. \((\d+) characters? left out\)$/.exec(text) || [])[1]);
+  assert.equal(left(maskSecrets(`x ${'-v '.repeat(200)}`)), 301);
+  assert.equal(left(maskArgs(['x', ...Array(200).fill('-v')])), 301);
+  assert.equal(left(maskText('ab '.repeat(200))), 299);
+  // also behind what is judged at most
+  for (const f of [(t) => maskSecrets(t), (t) => maskArgs(['x', t]), (t) => maskText(t)]) {
+    assert.ok(left(f(`${'-v '.repeat(3000)}C:\\y\\b.exe`)) >= 5000, f(`${'-v '.repeat(3000)}C:\\y\\b.exe`));
+    assert.ok(left(f(`"${'w '.repeat(3000)}"`)) >= 1000);
+  }
+  assert.equal(maskSecrets('x -v'), 'x -v');
+  // text that is cut twice keeps one mark, with the sum
+  assert.equal(left(showText(maskSecrets(`x ${'-v '.repeat(200)}`), 100)), 501);
+  assert.equal(showText(maskSecrets(`x ${'-v '.repeat(200)}`), 100).split('left out').length, 2);
 });
 
 test('C5: a list in one argument is every path in it', () => {

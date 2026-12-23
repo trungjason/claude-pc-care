@@ -589,16 +589,18 @@ test('an entry that fails is reported beside the one that worked', async (t) => 
 const PLIST = '<plist version="1.0"><dict><key>Label</key><string>invalid.example.agent</string><key>ProgramArguments</key><array><string>/opt/x/a</string></array></dict></plist>';
 
 // `loaded` is what `launchctl print` goes by; `sticky`: bootout answers 0 and the agent stays loaded.
-function mac({ loaded = true, sticky = false, dir } = {}) {
+// `answer`: what `print` says of an agent that is not loaded.
+const NOT_LOADED = { code: 113, stderr: 'Could not find service "invalid.example.agent" in domain for user gui: 501' };
+function mac({ loaded = true, sticky = false, dir, answer = NOT_LOADED } = {}) {
   const agents = dir || `${HOMES.darwin}/Library/LaunchAgents`;
   const file = `${agents}/a.plist`;
   const m = { file, calls: [], loaded };
   m.exec = fakeExec((cmd, args) => {
-    if (cmd === 'plutil') return { stdout: PLIST };
+    if (cmd === 'plutil') return { stdout: m.plist || PLIST };
     if (cmd === 'launchctl' && args[0] === 'print-disabled') return { stdout: 'disabled services = {\n}\n' };
     if (cmd === 'crontab') return { code: 1, stderr: 'no crontab for x' };
     if (cmd === 'codesign') return { code: 1, stderr: 'code object is not signed at all' };
-    if (cmd === 'launchctl' && args[0] === 'print') return { code: m.loaded ? 0 : 113 };
+    if (cmd === 'launchctl' && args[0] === 'print') return m.unread ? { code: 1 } : m.loaded ? { stdout: 'state = running' } : answer;
     if (cmd === 'launchctl') {
       m.calls.push([...args, m.fs.existsSync(file)]);
       const was = m.loaded;
@@ -662,7 +664,7 @@ function units({ scope = 'user', state = 'active', linked = false, global = fals
       if (m.unreadable) return { code: 1 };
       if (!mine) return { stdout: '' };
       if (!m.known) return { stdout: 'Id=evil.service\nLoadState=not-found\nActiveState=inactive\n' };
-      return { stdout: `Id=evil.service\nLoadState=loaded\nFragmentPath=${file}\n${state ? `ActiveState=${state}\n` : ''}ExecStart={ path=${m.program} ; argv[]=${m.program} ; ignore_errors=no }\n` };
+      return { stdout: `Id=evil.service\nLoadState=loaded\nFragmentPath=${file}\n${state ? `ActiveState=${state}\n` : ''}${(m.execs || [m.program]).map((c) => `ExecStart={ path=${c.split(' ')[0]} ; argv[]=${c} ; ignore_errors=no }\n`).join('')}` };
     }
     if (args.includes('is-enabled')) {
       if (m.isEnabled) return m.isEnabled;
@@ -1102,7 +1104,7 @@ test('I5: the prompt shows the arguments of an uninstaller, masked and visibly c
   assert.match(text, /u\.exe \/S --password \*\*\* C:\\data\\keep\\list\.txt/);
   assert.doesNotMatch(text, /hunter2x/);
   const long = planText(s, s.finding('a', [EVIL], [un({ kind: 'exe', command: [exe, ...Array(200).fill('/S')], argLine: 'x' })]));
-  assert.match(long, /\/S \.\.\. \(cut\)/);
+  assert.match(long, /\/S \.\.\. \(\d+ characters left out\)/);
   assert.match(planText(s, s.finding('a', [EVIL], [un({ kind: 'msi', id: GUID, command: ['msiexec.exe', '/x', GUID] })])), /uninstall Invented \(starts .*msiexec\.exe \/x \{11111111-2222-3333-4444-555555555555\}\)/i);
 });
 
@@ -1283,5 +1285,196 @@ test('Y1: the plan and the prompt show what an entry runs, masked and visibly cu
   assert.match(planText(s, entry('tool.exe --token ***')), /disable autostart x9 \(run-key in HKCU\\Run\), which runs: tool\.exe --token \*\*\*/);
   const asked = decide({ session_id: 's1', tool_name: 'Bash', tool_input: { command: 'node "/p/bin/pc-care.js" act --session s1' } }, { env: s.env, now: NOW, pluginRoot: '/p' });
   assert.match(asked.hookSpecificOutput.permissionDecisionReason, /which runs: tool\.exe/);
-  assert.match(planText(s, entry('a'.repeat(299))), /a \.\.\. \(cut\)/);
+  assert.match(planText(s, entry('a'.repeat(400))), /a \.\.\. \(100 characters left out\)/);
+});
+
+// ---------------------------------------------------------------- fix round 2
+
+const LEFT_OUT = / \.\.\. \(\d+ characters? left out\)/;
+const TEMP_JS = H('AppData\\Local\\Temp\\run.js');
+const uninstallText = (t, exe, args, argLine = 'x') => {
+  const s = setup(t, 'win32');
+  return planText(s, s.finding('a', [EVIL], [un({ kind: 'exe', command: [exe, ...args], argLine })]));
+};
+
+test('S1: padding in an uninstall command hides neither the script nor that something is missing', (t) => {
+  const node = 'C:\\Program Files\\Invented\\node.exe';
+  for (const space of [' ', '\u00a0', '\u3000', '\u3164', '\u2800']) {
+    const title = `--title=C:\\a${space.repeat(400)}b.txt`;
+    const text = uninstallText(t, node, [title, TEMP_JS], `"${title}" "${TEMP_JS}"`);
+    assert.ok(text.includes(`node.exe --title=C:\\a b.txt ${TEMP_JS})`), text);
+  }
+});
+
+test('S1: a script behind the cut of an uninstall command is still shown', (t) => {
+  const node = 'C:\\Program Files\\Invented\\node.exe';
+  const pad = Array(300).fill('-v');
+  for (const args of [[...pad, TEMP_JS], [...pad, `--require=${TEMP_JS}`], [...pad, 'run.js'], [...pad, H('AppData\\Local\\Temp\\a=b\\run.js')], [...Array(40).fill('C:\\data\\list.txt'), TEMP_JS]]) {
+    const text = uninstallText(t, node, args, args.join(' '));
+    assert.match(text, LEFT_OUT);
+    const file = args[args.length - 1].replace('--require=', '');
+    assert.ok(text.includes(file), `${file}\n${text}`);
+  }
+  // a longer name that begins the same is not the same file
+  const twin = uninstallText(t, node, [`${TEMP_JS}on`, ...pad, TEMP_JS], 'x');
+  assert.ok(twin.replace(`${TEMP_JS}on`, '').includes(TEMP_JS), twin);
+  // what is masked stays masked there
+  assert.ok(!uninstallText(t, node, [...pad, '--token', 'C:\\k\\hunter2.txt'], 'x').includes('hunter2'));
+});
+
+test('S1: a long path in the plan keeps its file name and shows its cut', (t) => {
+  const deep = `C:\\Program Files\\Invented\\${'d\\'.repeat(250)}uninst.exe`;
+  const text = uninstallText(t, deep, []);
+  assert.match(text, LEFT_OUT);
+  assert.match(text, /starts C:\\Program Files\\.*\\uninst\.exe\)/);
+  const s = setup(t, 'win32');
+  for (const action of [sealAction(deep), { ...stopOf(deep, [{ pid: 11, path: EVIL }]), scriptHost: true }]) {
+    const other = planText(s, s.finding('a', [EVIL], [action]));
+    assert.match(other, LEFT_OUT);
+    assert.match(other, /uninst\.exe/);
+  }
+});
+
+test('S1: a padded startup command shows the program it runs, and every cut', async (t) => {
+  const entryText = async (value) => {
+    const m = windows({ runKeys: [runKey('x9', value)] });
+    const s = await autostart(t, m, 'x9');
+    return planText(s, s.finding('f1', [EVIL], [s.action]));
+  };
+  const node = '"C:\\Program Files\\Runtime\\node.exe"';
+  const spaces = await entryText(`${node} --title="C:\\a${' '.repeat(400)}b.txt" "${TEMP_JS}"`);
+  assert.ok(spaces.includes(TEMP_JS), spaces);
+  assert.doesNotMatch(spaces, LEFT_OUT);
+  const pad = '-v '.repeat(300);
+  for (const [value, file] of [
+    [`${node} ${pad}"${TEMP_JS}"`, TEMP_JS],
+    [`${node} ${pad}run.js`, 'run.js'],
+    [`${SYS}cmd.exe /c echo ${pad}& ${EVIL}`, EVIL],
+    [`${SYS}cmd.exe /c echo ${[1, 2, 3, 4, 5, 6, 7].map((n) => `C:\\data\\${n}.txt`).join(' ')} ${pad}& ${EVIL}`, EVIL],
+  ]) {
+    const text = await entryText(value);
+    assert.match(text, LEFT_OUT, value);
+    assert.ok(text.includes(file), text);
+  }
+  // more files than are listed: their number is said
+  assert.match(await entryText(`${SYS}cmd.exe /c echo ${pad}${Array.from({ length: 20 }, (_, n) => `C:\\data\\${n}.exe`).join(' ')}`), /and \d+ more/);
+});
+
+test('S1: the commands of a systemd unit, a launch agent and a crontab line are cut with a mark and name what they run', async (t) => {
+  const pad = '-v '.repeat(300).trim();
+  const m = units();
+  m.execs = [`/usr/bin/true ${pad}`, `/usr/bin/true ${pad}`, `/usr/bin/python3 ${pad} /home/alice/.x/late.py`];
+  const linux = setup(t, 'linux', { exec: m.exec, fs: m.fs });
+  const unit = planText(linux, linux.finding('f1', ['/home/alice/.x/a'], [await offered(linux.ctx, 'evil.service')]));
+  const a = mac();
+  a.plist = PLIST.replace('<string>/opt/x/a</string>', `<string>/usr/bin/python3</string>${'<string>-v</string>'.repeat(300)}<string>/opt/x/late.py</string>`);
+  const apple = setup(t, 'darwin', { exec: a.exec, fs: a.fs });
+  const agent = planText(apple, apple.finding('f1', ['/opt/x/a'], [await offered(apple.ctx, 'invalid.example.agent')]));
+  for (const text of [unit, agent]) {
+    assert.match(text, LEFT_OUT);
+    assert.match(text, /late\.py/);
+  }
+  const cron = fakeExec((cmd) => (cmd === 'crontab' ? { stdout: `5 4 * * * /opt/x/a ${pad} /opt/x/late.sh\n` } : { code: 1, error: 'ENOENT' }));
+  const [line] = (await listPersistence({ ...linux.ctx, exec: cron })).filter((e) => e.kind === 'cron');
+  assert.match(line.command, /^5 4 \* \* \* \/opt\/x\/a .* \.\.\. \(\d+ characters left out\)$/);
+  assert.ok(line.mentions.includes('/opt/x/late.sh'));
+});
+
+test('S2: bootout is always run, and "not loaded" is only taken from an answer that says so', async (t) => {
+  const order = async (answer) => {
+    const m = mac({ loaded: false, answer });
+    const { s, r } = await macRun(t, m);
+    assert.deepEqual(r.done, ['f1'], reason(r));
+    return { m, s, text: renderActSummary(r), before: s.records()[0].before };
+  };
+  const known = await order();
+  assert.deepEqual(known.m.calls.map((c) => c[0]), ['bootout']);
+  assert.equal(known.before.loaded, false);
+  assert.doesNotMatch(known.text, /could not be read|still loaded/);
+  for (const answer of [{ code: 1 }, { code: 113 }, { code: 5, stderr: 'Input/output error' }, { code: 125, stderr: 'Domain does not support specified action' }, { code: 113, stderr: 'Could not find domain for user gui: 501' }, { timedOut: true, code: null }]) {
+    const { m, text, before } = await order(answer);
+    assert.deepEqual(m.calls.map((c) => c[0]), ['bootout'], JSON.stringify(answer));
+    assert.equal(before.loaded, null);
+    assert.match(text, /whether it is still loaded could not be read, so it may still run/);
+  }
+});
+
+test('S2: an agent whose state was unread but which bootout unloaded is loaded again when its file cannot be moved', async (t) => {
+  for (const [loaded, want] of [[true, ['bootout', 'bootstrap']], [false, ['bootout']]]) {
+    const m = mac({ loaded });
+    m.unread = true;
+    m.fs.renameSync = () => { throw Object.assign(new Error('no'), { code: 'EACCES' }); };
+    const { r } = await macRun(t, m);
+    assert.deepEqual(r.done, []);
+    assert.deepEqual(m.calls.map((c) => c[0]), want);
+  }
+});
+
+test('S2: whether it is loaded is asked again after bootout, whatever was said before', async (t) => {
+  for (const [before, after, want] of [[true, false, /still loaded, so it can run/], [false, true, /could not be read, so it may still run/]]) {
+    const m = mac({ loaded: before, sticky: before });
+    m.unread = before;
+    const real = m.exec;
+    const s = setup(t, 'darwin', {
+      fs: m.fs,
+      exec: { ...real, run: async (cmd, args, opts) => {
+        const r = await real.run(cmd, args, opts);
+        if (args[0] === 'bootout') m.unread = after;
+        return r;
+      } },
+    });
+    const r = await s.go(s.finding('f1', ['/opt/x/a'], [await offered(s.ctx, 'invalid.example.agent')]));
+    assert.match(renderActSummary(r), want);
+  }
+});
+
+test('S1: many data files do not crowd out what can be run, and how many are not listed is exact', (t) => {
+  const { winCommand } = require('../lib/scan/security/command');
+  const data = (n) => Array.from({ length: n }, (_, i) => `C:\\data\\${i}.txt`);
+  const run = winCommand(`"C:\\apps\\t.exe" ${data(7).join(' ')} C:\\apps\\late.exe`, {});
+  assert.deepEqual([run.mentions[0], run.mentions.length, run.unlisted], ['C:\\apps\\late.exe', 5, 3]);
+  const node = 'C:\\Program Files\\Invented\\node.exe';
+  const text = uninstallText(t, node, [...data(60), 'late.js'], [...data(60), 'late.js'].join(' '));
+  assert.match(text, /it runs or names late\.js, /);
+  const s = setup(t, 'win32');
+  const entry = (more) => planText(s, s.finding('b', [EVIL], [{ type: 'disable-autostart', reversible: true, entries: [{ kind: 'run-key', name: 'x9', location: 'HKCU\\Run', command: 'a.exe', ...more }] }]));
+  assert.match(entry({ mentions: ['C:\\a\\b.exe'], unlisted: 3 }), /which runs: a\.exe; it runs or names C:\\a\\b\.exe and 3 more/);
+  assert.match(entry({ unlisted: 1 }), /; it names 1 more file$/m);
+});
+
+test('S3: an installer named after a runtime is no interpreter, a versioned runtime is', (t) => {
+  const { runsOthers } = require('../lib/interpreters');
+  for (const name of ['python-3.12.1', 'python-3.12.1-amd64', 'node-v20', 'node-20', 'ruby-3.2', 'php-8.3', 'perl-5.38', 'autohotkey-2.0']) assert.equal(runsOthers(name), false, name);
+  for (const name of ['python3.12', 'python3', 'python312', 'pythonw3.12', 'perl5.38', 'ruby3.2', 'php8', 'lua5.4', 'autohotkey64', 'autohotkeyu32', 'autoit3_x64']) assert.equal(runsOthers(name), true, name);
+  const { splitCommand, allowFor } = require('../lib/scan/disk/programs');
+  const file = 'C:\\ProgramData\\Package Cache\\x\\python-3.12.1.exe';
+  assert.deepEqual(splitCommand(`"${file}" /uninstall`, allowFor(setup(t, 'win32').ctx, null)).command, [file, '/uninstall']);
+});
+
+test('S4: a path on another computer does not switch off the check of the files on this one', async (t) => {
+  const own = 'C:\\apps\\maker\\lib.dll';
+  const run = async (args, { signer = 'Microsoft Corporation', netDrives = [], files = { [own]: 'x' }, lstat, execute = `${SYS}rundll32.exe` } = {}) => {
+    const w = watched(files);
+    const fs = lstat ? new Proxy(w.fs, { get: (o, k) => (k === 'lstatSync' ? lstat : o[k]) }) : w.fs;
+    const m = windows({ tasks: [{ name: 'T', folder: '\\', state: 'Ready', execute, args }], signer, netDrives });
+    const s = await autostart(t, m, 'T', { fs });
+    const r = await s.off();
+    assert.deepEqual(w.seen.filter((p) => p.startsWith('\\\\') || p.startsWith('Z:') || p.includes('sys.')), [], args);
+    const asked = m.exec.calls.filter((c) => c.args.length === 4 && c.opts.input).map((c) => Buffer.from(c.opts.input, 'base64').toString('utf8')).filter((x) => x.startsWith('[')).flatMap((x) => JSON.parse(x));
+    assert.ok(!asked.some((p) => p.includes('host.example') || p.includes('Z:') || p.includes('sys.')), asked.join());
+    return { off: m.changes.length === 1, why: reason(r) };
+  };
+  for (const [args, netDrives] of [[`${own},Run ${SHARE}a.dll`, []], [`${own},Run Z:\\t\\a.dll`, ['Z:\\']], [`${own},Run C:\\sys.\\a.dll`, []]]) {
+    const maker = await run(args, { netDrives });
+    assert.equal(maker.off, false, args);
+    assert.match(maker.why, /^system-entry/, args);
+    assert.equal((await run(args, { netDrives, signer: 'Invented Tools Ltd' })).off, true, args);
+    assert.match((await run(args, { netDrives, signer: 'broken' })).why, /^not-checked/, args);
+    assert.match((await run(args, { netDrives, lstat: () => { throw Object.assign(new Error('x'), { code: 'EACCES' }); } })).why, /^not-checked/, args);
+  }
+  // nothing on this computer to look at
+  assert.equal((await run(`${SHARE}a.dll,Run`)).off, true);
+  // the maker's own PowerShell says nothing about a script on another computer that it runs
+  const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
+  assert.equal((await run(`-File ${SHARE}a.ps1`, { execute: pwsh, files: { [pwsh]: 'x' } })).off, true);
 });

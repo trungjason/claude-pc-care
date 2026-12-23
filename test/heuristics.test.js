@@ -397,6 +397,30 @@ test('a script is not asked for a signature it never has, except the kinds that 
   }
 });
 
+test('S5: a .php, .ahk, .au3 or .lua script that an interpreter runs is judged like a .py or .rb one', async () => {
+  const judged = async (ext) => {
+    const file = H(`AppData\\Roaming\\a.${ext}`);
+    const host = 'C:\\Program Files\\Runtime\\host.exe';
+    const r = await world({ entries: [auto(host, { mentions: [file], uncertain: true })], sigs: { [file]: UNSIGNED, [host]: DEV } });
+    const f = byPath(r, file);
+    return f ? [f.severity, ids(f)] : null;
+  };
+  const want = await judged('py');
+  assert.ok(want);
+  for (const ext of ['rb', 'php', 'ahk', 'au3', 'lua']) assert.deepEqual(await judged(ext), want, ext);
+});
+
+test('S1: a cut command in the report and in what was not checked says how much is missing', async () => {
+  const file = H('AppData\\Roaming\\x.exe');
+  const commandLine = `"${file}" ${'-v '.repeat(200)}`;
+  const r = await world({ procs: [proc(file, { commandLine })], sigs: { [file]: UNSIGNED } });
+  assert.match(renderSecurity(r).split('\n').find((l) => l.includes('Command: ')), / \.\.\. \(\d{3} characters left out\)$/);
+  assert.match(byPath(r, file).evidence.processes[0].commandLine, / \.\.\. \(\d{3} characters left out\)$/);
+  const odd = await world({ procs: [proc(PS, { commandLine: `powershell.exe -Command Get-Thing ${'-v '.repeat(200)}` })], sigs: { [PS]: MS } });
+  const row = odd.notChecked.find((x) => x.command);
+  assert.match(row.command, / \.\.\. \(\d{3} characters left out\)$/);
+});
+
 test('entries without a program, on the network or switched off are not signs; the first two are counted', async () => {
   const off = H('AppData\\Roaming\\off.exe');
   const share = '\\\\host\\share\\a.exe';
