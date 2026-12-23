@@ -11,6 +11,8 @@ Commands:
   restore <run-id> [ids]  Put quarantined items back and switch startup entries on again
                           (what a security run took away only by its id)
   scan disk               Scan the run's scope for space to reclaim (--budget-s <seconds>)
+  scan security           Look the whole PC over for signs of malware (--av-scan: run the
+                          antivirus quick scan too)
   report [--json]         Print the last scan again
   plan approve|show       Approve findings into the run's plan, or show it
                           (by id, <id>@<action>, tier:<tier> or severity:<sev>)

@@ -54,6 +54,8 @@ const COMMANDS = {
   'run end': { file: 'run', flags: ['session'], required: ['session'] },
   'run status': { file: 'run', flags: ['session'], required: ['session'] },
   'scan disk': { file: 'scan', flags: ['session', 'budget-s'], required: ['session'] },
+  'scan security': { file: 'scan', flags: ['session', 'av-scan'], required: ['session'] },
+  evidence: { file: 'evidence', flags: ['session'], required: ['session'] },
   report: { file: 'report', flags: ['session', 'json'], required: ['session'] },
   'plan approve': { file: 'plan', flags: ['session'], required: ['session'] },
   'plan show': { file: 'plan', flags: ['session'], required: ['session'] },
@@ -67,7 +69,7 @@ const COMMANDS = {
 function usage() {
   const out = {};
   for (const m of read('bin', 'pc-care.js').matchAll(/^ {2}([a-z]+)(?: ([a-z]+(?:\|[a-z]+)*))?[ \[<]/gm)) {
-    out[m[1]] = m[2] ? m[2].split('|') : [];
+    out[m[1]] = [...(out[m[1]] || []), ...(m[2] ? m[2].split('|') : [])];
   }
   return out;
 }
@@ -143,7 +145,9 @@ function sources(dir = path.join(ROOT, 'lib')) {
 // separate the parts that are looked up.
 function checkOutput(text, { phrases, other }) {
   const all = sources();
-  const printed = (s) => s.split(/…|; /).map((p) => p.trim()).filter(Boolean).every((p) => all.includes(p));
+  // the name of a refusal is made from its code: E_STILL_ON is printed as still-on
+  const code = (p) => /^[a-z]+(-[a-z]+)*:?$/.test(p) && all.includes(`'E_${p.replace(':', '').replace(/-/g, '_').toUpperCase()}'`);
+  const printed = (s) => s.split(/…|; /).map((p) => p.trim()).filter(Boolean).every((p) => all.includes(p) || code(p));
   const quoted = spans(text);
   for (const p of phrases) {
     assert.ok(quoted.includes(p), `output phrase not quoted in the skill: ${p}`);
@@ -165,20 +169,21 @@ function checkHardRules(body, rules) {
 
 // ---- allowed-tools
 
-const READ_ONLY = ['run start --session s --skill disk-cleanup --scope "C:/"', 'run end --session s', 'run status --session s',
+const READ_ONLY = ['run start --session s --skill x --scope "C:/"', 'run end --session s', 'run status --session s',
   'report --session s', 'plan show --session s', 'plan approve --session s tier:safe', 'quarantine list'];
 const CHANGING = ['act --session s', 'restore 20260101-000000-abcd', 'quarantine purge --run x', 'quarantine purge --older-than 30d'];
 
-// The read-only commands (and `scan`, the skill's own scan) are pre-approved for both shells; nothing else is.
-function checkAllowedTools(rules, { scan }) {
+// The read-only commands (`also`: the skill's own, its scan among them) are pre-approved for both shells; nothing that
+// changes files is, nor what `never` names.
+function checkAllowedTools(rules, { also, never = [] }) {
   const matches = (tool, command) => rules.some((rule) => {
     const m = /^(\w+)\((.*)\)$/.exec(rule);
     const re = m[2].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ \\\*$/, '( .*)?').replace(/\\\*/g, '.*');
     return m[1] === tool && new RegExp(`^${re}$`).test(command);
   });
   for (const tool of ['Bash', 'PowerShell']) {
-    for (const ok of [...READ_ONLY, `${scan} --session s`]) assert.ok(matches(tool, `${CLI} ${ok}`), `${tool} not pre-approved: ${ok}`);
-    for (const bad of CHANGING) assert.equal(matches(tool, `${CLI} ${bad}`), false, `${tool} pre-approves: ${bad}`);
+    for (const ok of [...READ_ONLY, ...also]) assert.ok(matches(tool, `${CLI} ${ok}`), `${tool} not pre-approved: ${ok}`);
+    for (const bad of [...CHANGING, ...never]) assert.equal(matches(tool, `${CLI} ${bad}`), false, `${tool} pre-approves: ${bad}`);
   }
   for (const rule of rules) {
     assert.ok(rule.startsWith(`Bash(${CLI} `) || rule.startsWith(`PowerShell(${CLI} `), `rule outside the CLI: ${rule}`);
@@ -186,4 +191,4 @@ function checkAllowedTools(rules, { scan }) {
   }
 }
 
-module.exports = { read, parseSkill, checkCommands, checkSelectors, checkOutput, checkHardRules, checkAllowedTools };
+module.exports = { read, parseSkill, spans, fences, checkCommands, checkSelectors, checkOutput, checkHardRules, checkAllowedTools };
