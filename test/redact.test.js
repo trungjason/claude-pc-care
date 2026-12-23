@@ -278,11 +278,12 @@ test('m8: a name that is an ordinary word is only taken out as a whole word', ()
 test('m9: a very long text neither ends with an error nor takes long', () => {
   const { maskCommand } = later('mask');
   const { winCommand, posixLine } = later('scan/security/command');
-  const t = Date.now();
+  const cpuMs = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; }; // not the clock: a busy computer must not fail this
+  const t = cpuMs();
   redact(`${'a b'.repeat(50000)}%41`, ID);
   const long = `C:\\apps\\a.exe ${'a'.repeat(32000)}`;
   maskCommand(long);
   winCommand(long, {});
   posixLine(long);
-  assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
+  assert.ok(cpuMs() - t < 5000, `${cpuMs() - t} ms`);
 });

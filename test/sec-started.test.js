@@ -82,11 +82,14 @@ test('I2: what is started but may not be shown is counted, not named; other argu
   assert.ok(!maskSecrets(`${CMD} /c echo a&hunter2`).includes('hunter2'));
 });
 
+// Processor time in ms, not the clock: a busy computer (or a CI runner) must not fail a speed test.
+const cpuMs = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
+
 test('I2: quotes and nesting do not make it slow or endless', () => {
   for (const s of ['"', "'", '(', '&', '$(', '`', 'cmd /c ', 'start ', '^', 'if ', 'for in ']) {
-    const t = Date.now();
+    const t = cpuMs();
     maskCommand(`${CMD} /c ${s.repeat(8000)}`, { shell: true });
-    assert.ok(Date.now() - t < 2000, `${s}: ${Date.now() - t} ms`);
+    assert.ok(cpuMs() - t < 2000, `${s}: ${cpuMs() - t} ms`);
   }
 });
 
@@ -173,10 +176,10 @@ test('T2: 32,000 characters of anything are read well under a second, by every s
     for (const piece of ['\\"', '"', "'", '^', '^"', '(', ')', '&', ' ', '`', '$(', '\\', '"a" ', '" ', "' ", 'a(', '%', 'start ', 'cmd /c ', 'sh -c ', '"&', 'if ']) {
       const text = `${piece.repeat(Math.floor(32000 / piece.length))}x`;
       for (const input of [[shell, option, text], [shell, option, `"${text}"`]]) {
-        const t = Date.now();
+        const t = cpuMs();
         maskList(input);
         maskCommand(input.join(' '));
-        assert.ok(Date.now() - t < 1000, `${shell} ${piece}: ${Date.now() - t} ms`);
+        assert.ok(cpuMs() - t < 1000, `${shell} ${piece}: ${cpuMs() - t} ms`);
       }
     }
   }
