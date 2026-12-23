@@ -1,7 +1,7 @@
 'use strict';
 // A small writable file system in memory, for actions on win32, darwin and linux paths on any host. Only what
 // quarantine and the startup readers use. `modes` are kept as they are set, which a real win32 disk does not do.
-//   diskFs({ '<path>': 'text' | { link: '<target>' } }, { mode })
+//   diskFs({ '<path>': 'text' | { text, mtimeMs, ctimeMs, birthtimeMs, ino } | { link: '<target>' } }, { mode })
 const err = (code, p) => Object.assign(new Error(`${code}: ${p}`), { code });
 
 function diskFs(files = {}, { mode = 0o644 } = {}) {
@@ -29,7 +29,7 @@ function diskFs(files = {}, { mode = 0o644 } = {}) {
   const stat = (p) => {
     const n = get(p);
     return {
-      size: (n.text || '').length, mode: n.mode, mtimeMs: 0, dev: 1,
+      size: (n.text || '').length, mode: n.mode, mtimeMs: n.mtimeMs || 0, ctimeMs: n.ctimeMs || 0, birthtimeMs: n.birthtimeMs || 0, ino: n.ino || 7, dev: 1,
       isFile: () => n.text !== undefined, isDirectory: () => !!n.dir, isSymbolicLink: () => n.link !== undefined,
     };
   };
@@ -56,6 +56,7 @@ function diskFs(files = {}, { mode = 0o644 } = {}) {
         if (k !== from && !k.startsWith(`${from}/`)) continue;
         nodes.delete(k);
         nodes.set(to + k.slice(from.length), n);
+        n.ctimeMs = (n.ctimeMs || 0) + 1; // as real systems do
       }
     },
     chmodSync(p, m) { get(p).mode = m; },

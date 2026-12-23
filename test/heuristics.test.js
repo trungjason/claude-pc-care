@@ -1337,3 +1337,13 @@ test('X13c, d: only a host with a readable path is stopped; title, plan and prom
   const own = await world({ procs: two, sigs: { [tool]: UNSIGNED } });
   assert.match(plan(byPath(own, tool)), new RegExp(`stop process t\\.exe \\(pid ${two[0].pid}, ${two[1].pid}\\)`));
 });
+
+test('I1: a finding notes what its file was like when it was scanned', async () => {
+  const file = H('AppData\\Roaming\\x9svc.exe');
+  const p = proc(file);
+  const at = Date.parse('2026-01-01');
+  const r = await world({ procs: [p], ports: [listen(p)], entries: [auto(file)], sigs: { [file]: UNSIGNED } });
+  const { fileState } = byPath(r, file).evidence;
+  assert.deepEqual([fileState.size, fileState.mtimeMs], [1, at]);
+  assert.deepEqual(Object.keys(fileState).filter((k) => !['size', 'mtimeMs', 'ctimeMs', 'birthtimeMs', 'ino'].includes(k)), []);
+});

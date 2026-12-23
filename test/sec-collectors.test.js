@@ -868,3 +868,13 @@ test('antivirus: a detection that is still active says so', async () => {
   const s = await avStatus(avCtx([two]));
   assert.deepEqual(s.detections.map((d) => [d.id, d.active]).sort(), [['d2', true], ['d3', undefined]]);
 });
+
+test('m7: a long name of an extension or a threat is cut with a mark', async (t) => {
+  const long = `${'word '.repeat(40)}end`;
+  const home = tmp(t);
+  put(home, path.join(...chromeRoot, 'Default', 'Extensions', 'aaaa', '1_0', 'manifest.json'), JSON.stringify({ name: long, version: '1' }));
+  const [x] = await listExtensions(hostCtx(home));
+  assert.match(x.name, / \.\.\. \(\d+ characters left out\)$/);
+  const s = await avStatus(avCtx([{ ...DEFENDER, detections: [{ ...fresh.detections[0], name: `Trojan:Win32/${'x'.repeat(200)}` }] }]));
+  assert.match(s.detections[0].name, / \.\.\. \(\d+ characters left out\)$/);
+});

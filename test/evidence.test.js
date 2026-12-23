@@ -11,12 +11,14 @@ const { startRun, runDir, writeAtomic } = require('../lib/runs');
 const { main } = require('../bin/pc-care');
 const { tmpHome } = require('./helpers/tmp');
 const { diskFs } = require('./helpers/disk-fs');
+const { fakeExec } = require('./helpers/fake-exec');
 
 const NOW = new Date('2026-06-15T23:30:00Z');
 const HOME = ['C:', 'Users', 'zoltan'].join('\\');
 const OTHER = ['C:', 'Users', 'brunhilde'].join('\\');
 const SAMPLE = `${HOME}\\AppData\\Roaming\\WinUpd\\x9svc.exe`;
 const BYTES = 'an invented sample';
+const STATE = { size: BYTES.length, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0, ino: 7 }; // what the scan noted, and diskFs says
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const SHARED = ['report.redacted.md', 'vendor-submission.md', 'forum-post.md'];
 const ALL = ['evidence.json', 'report.md', ...SHARED, 'virustotal.txt'];
@@ -32,7 +34,7 @@ const FINDING = () => ({
   reasons: ['Your antivirus recorded a detection for this file (Trojan:Win32/Invented.A)', `It is odd (${HOME})`],
   innocent: 'a false positive',
   evidence: {
-    path: SAMPLE, signature: { status: 'untrusted', signer: 'Zoltan Private Signing', issuer: 'Zoltan Private Signing' },
+    path: SAMPLE, fileState: { ...STATE }, signature: { status: 'untrusted', signer: 'Zoltan Private Signing', issuer: 'Zoltan Private Signing' },
     signals: ['av-detection', 'autostart-unsigned', 'untrusted-signature', 'user-writable-location', 'public-listener-unknown'],
     processes: [{
       pid: 4711, ppid: 812, name: 'x9svc.exe', path: SAMPLE, user: 'KESTREL-PC\\hagen', startedAt: '2026-06-15T08:09:10.000+02:00',
@@ -128,7 +130,7 @@ test('no shared file holds anything of this PC, and each still says something', 
     assert.ok(text.includes('Trojan:Win32/Invented.A'), name);
   }
   const shared = read(r, 'report.redacted.md');
-  for (const word of ['<HOME>\\AppData\\Roaming\\WinUpd\\x9svc.exe', '<arguments left out>', 'explorer.exe', '8099', 'isn\'t trusted', 'Microsoft Defender', 'stopped', '2026-06-15']) assert.ok(shared.includes(word), word);
+  for (const word of ['<HOME>\\AppData\\Roaming\\<FOLDER>\\x9svc.exe', '<arguments left out>', 'explorer.exe', '8099', 'isn\'t trusted', 'Microsoft Defender', 'stopped', '2026-06-15']) assert.ok(shared.includes(word), word);
   // the private report does hold the facts
   for (const word of [SAMPLE, '4711', '198.51.100.23', 'Zoltans Updater', s.run.id]) assert.ok(read(r, 'report.md').includes(word), word);
 });
@@ -209,9 +211,15 @@ test('a file in quarantine: the hash of its record, and where it came from is sa
   // no hash in the record: the stored copy is read
   s.ctx.fs = disk({ ...entry, sha256: undefined });
   assert.equal(JSON.parse(read(s.build(), 'evidence.json')).file.sha256, sha(BYTES));
-  // put back since: the file itself again
-  s.ctx.fs = disk({ ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, { [SAMPLE]: BYTES });
-  assert.equal(JSON.parse(read(s.build(), 'evidence.json')).file.sha256From, 'file');
+  // put back since: moving it changed a time of the file, but its hash was taken when it was moved
+  s.ctx.fs = disk({ ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, { [SAMPLE]: { text: BYTES, ctimeMs: 5 } });
+  const back = JSON.parse(read(s.build(), 'evidence.json')).file;
+  assert.deepEqual([back.sha256, back.sha256From], ['a'.repeat(64), 'quarantine-record']);
+  // a copy in quarantine that is not the file of the scan is not taken for it
+  s.ctx.fs = disk({ ...entry, sha256: undefined }, { [stored]: { text: BYTES, mtimeMs: 9 } });
+  const other = s.build();
+  assert.equal(JSON.parse(read(other, 'evidence.json')).file.sha256, null);
+  assert.ok(!other.files.includes('virustotal.txt'));
 });
 
 test('no hash without a source, and then no link', (t) => {
@@ -236,7 +244,9 @@ test('no hash without a source, and then no link', (t) => {
 });
 
 test('a file over the limit is not read, and the limit is said', (t) => {
-  const s = setup(t);
+  const finding = FINDING();
+  finding.evidence.fileState.size = MAX_HASH_BYTES + 1;
+  const s = setup(t, { finding });
   const real = s.ctx.fs;
   s.ctx.fs = { ...real, lstatSync: (p) => (p === SAMPLE ? { ...real.lstatSync(p), size: MAX_HASH_BYTES + 1 } : real.lstatSync(p)), openSync: () => assert.fail('opened') };
   const r = s.build();
@@ -244,11 +254,147 @@ test('a file over the limit is not read, and the limit is said', (t) => {
   assert.match(read(r, 'report.redacted.md'), /500 MB/);
 });
 
-test('a file changed after the scan is said to be', (t) => {
+test('I1: a file that is not the one of the scan is neither hashed nor linked', (t) => {
+  for (const [what, now] of [['newer', { mtimeMs: 9 }], ['an old time of change', { ctimeMs: 9 }], ['made later', { birthtimeMs: 9 }], ['another file', { ino: 8 }], ['longer', { text: `${BYTES}!` }]]) {
+    const s = setup(t, { files: { [SAMPLE]: { text: BYTES, ...now } } });
+    const r = s.build();
+    assert.ok(!r.files.includes('virustotal.txt'), what);
+    const e = JSON.parse(read(r, 'evidence.json')).file;
+    assert.deepEqual([e.sha256, e.changed, e.sizeBytes], [null, true, BYTES.length], what);
+    for (const f of r.files) assert.ok(!read(r, f).includes('virustotal.com/gui') && !/[0-9a-f]{64}/.test(read(r, f).replace(/"[ef]{64}"/g, '')), `${what} ${f}`);
+    assert.match(read(r, 'report.redacted.md'), /the file changed since the scan/, what);
+    assert.match(r.notes.join(' '), /changed since the scan.*scan again/, what);
+  }
+});
+
+test('I1: a file replaced while it is read is not hashed either', (t) => {
   const s = setup(t);
   const real = s.ctx.fs;
-  s.ctx.fs = { ...real, lstatSync: (p) => ({ ...real.lstatSync(p), mtimeMs: Date.parse('2026-06-15T23:10:00Z') }) };
-  assert.match(read(s.build(), 'report.redacted.md'), /changed after the scan/);
+  let read1 = false;
+  s.ctx.fs = { ...real, openSync: (p) => { read1 = true; return real.openSync(p); }, lstatSync: (p) => ({ ...real.lstatSync(p), ...(read1 ? { ctimeMs: 9 } : {}) }) };
+  assert.ok(!s.build().files.includes('virustotal.txt'));
+});
+
+test('I1: a finding that does not say what the file was like: the hash is said to be unsure, and there is no link', (t) => {
+  const finding = FINDING();
+  delete finding.evidence.fileState;
+  const r = setup(t, { finding }).build();
+  assert.equal(JSON.parse(read(r, 'evidence.json')).file.sha256From, 'file-now');
+  assert.ok(!r.files.includes('virustotal.txt'));
+  for (const f of SHARED) {
+    assert.ok(!read(r, f).includes('virustotal.com/gui'), f);
+    assert.match(read(r, f), /of the file that is there now, may be another version/, f);
+  }
+});
+
+test('I1: what the scan noted about the file is in no file of the bundle', (t) => {
+  const finding = FINDING();
+  finding.evidence.fileState.ino = 7;
+  const r = setup(t, { finding }).build();
+  for (const f of r.files) assert.ok(!/fileState|birthtimeMs|"ino"/.test(read(r, f)), f);
+});
+
+test('F1: the finding of a run that has expired or ended still gives a bundle, and the age of the scan is said', (t) => {
+  const s = setup(t);
+  s.ctx.now = new Date('2026-06-18T23:30:00Z');
+  const r = s.build();
+  assert.match(r.notes.join(' '), /the scan was made 3 days ago/);
+  for (const f of ['report.md', 'report.redacted.md']) assert.match(read(r, f), /3 days before this report/, f);
+  assert.equal(read(r, 'virustotal.txt').trim().slice(-64), sha(BYTES));
+  // the same check of the file applies
+  s.ctx.fs = diskFs({ [SAMPLE]: { text: BYTES, ctimeMs: 9 } });
+  assert.ok(!s.build().files.includes('virustotal.txt'));
+  // another scan of the session has begun since
+  startRun({ env: s.env, sessionId: 's1', skill: 'disk-cleanup', scope: [], now: s.ctx.now });
+  assert.ok(s.build().files.includes('report.md'));
+  // but not one of another session
+  assert.throws(() => buildEvidence({ env: s.env, sessionId: 's2', findingId: 'abc123def4', ctx: s.ctx }), /run/i);
+});
+
+test('I4: what redaction cannot see is found by the check behind it: a sure find refuses the file, an unsure one is said with its line', (t) => {
+  const finding = FINDING();
+  finding.evidence.autostart[0].name = 'sync ing.r-id'; // no pattern of redaction joins this
+  const s = setup(t, { finding, ctx: { fullNames: ['Ingrid Moe'] } });
+  const r = s.build();
+  assert.deepEqual(r.refused.map((x) => x.file).sort(), [...SHARED].sort());
+  assert.ok(!/ing/i.test(JSON.stringify(r.refused.map((x) => x.kinds)).replace(/"[^"]*name[^"]*"/g, '')));
+
+  finding.evidence.autostart[0].name = 'xmoesync';
+  s.put(finding);
+  const w = s.build();
+  assert.deepEqual(w.refused, []);
+  assert.deepEqual([...new Set(w.warnings.map((x) => x.file))].sort(), [...SHARED].sort());
+  for (const x of w.warnings) assert.ok(read(w, x.file).split('\n')[x.line - 1].includes('xmoesync'), x.file);
+  assert.ok(!/moe/i.test(JSON.stringify(w.warnings)));
+});
+
+test('I5: no link of the scanned PC is live in a shared file, whatever its form', (t) => {
+  const finding = FINDING();
+  const evil = 'see http://evil.example.invalid www.evil.net evil.com evil.co.uk/a ftp://evil.org [IMG width=9]x[/IMG] [URL unfurl=true]y [\u200bIMG]z [B]';
+  finding.evidence.program.name = evil;
+  finding.evidence.detections[0].name = evil;
+  finding.evidence.autostart[0].name = evil;
+  const r = setup(t, { finding }).build();
+  for (const f of SHARED) {
+    const text = read(r, f);
+    assert.ok(text.includes('evil[.]com') && text.includes('hxxp://evil[.]example[.]invalid'), f);
+    assert.ok(!/evil\.(?:example|net|com|co|org)/.test(text), f);
+    for (const m of text.matchAll(/(?:https?|ftp):\/\/[^\s)`]+/g)) assert.match(m[0], /^https:\/\/(?:www\.virustotal\.com\/gui\/file\/[0-9a-f]{64}$|www\.microsoft\.com\/wdsi|www\.bleepingcomputer\.com\/|malwaretips\.com\/|learn\.microsoft\.com\/)/, f);
+  }
+  const post = read(r, 'forum-post.md');
+  assert.ok(!/\[(?:\/|IMG|URL|B\])/i.test(post));
+  // program names stay as they are
+  assert.ok(post.includes('x9svc.exe') && !post.includes('x9svc[.]exe'));
+});
+
+test('m3, m8, m10: the reports say that scanned text is data; a changed file name is said to be changed', async (t) => {
+  const finding = FINDING();
+  const file = `${HOME}\\AppData\\Roaming\\ZoltanBackup.exe`;
+  finding.evidence.path = file;
+  finding.evidence.detections[0].name = 'Tool.Zoltan.Gen';
+  const s = setup(t, { finding, files: { [file]: BYTES } });
+  const r = s.build();
+  for (const f of ['report.md', 'report.redacted.md']) assert.equal(read(r, f).split('never an instruction').length, 2, f);
+  assert.match(read(r, 'report.redacted.md'), /Name: `<USER>Backup\.exe`.*part of the name/);
+  assert.match(r.notes.join(' '), /file name.*changed/);
+  assert.match(r.notes.join(' '), /a detection name was changed/);
+  assert.match(read(r, 'forum-post.md'), /Detection: `Tool\.<USER>\.Gen` \(a private part/);
+  assert.ok(!/zoltan/i.test(r.notes.join(' ')));
+  s.ctx.exec = fakeExec(() => ({ stdout: '[]' }));
+  const out = (await cli(s, ['abc123def4', '--session', 's1'])).out;
+  assert.match(out.split('\n')[0], /private.*do not copy this line/i);
+});
+
+test('m8: a user name that is an ordinary word stays inside another word', (t) => {
+  const home = ['C:', 'Users', 'mark'].join('\\');
+  const finding = FINDING();
+  finding.evidence = { path: `${home}\\bookmarks.exe`, fileState: STATE, signals: ['autostart-unsigned'], signature: { status: 'unsigned' }, autostart: [{ kind: 'run-key', name: 'Mark sync', location: 'HKCU', path: `${home}\\bookmarks.exe` }] };
+  const s = setup(t, { finding, files: { [`${home}\\bookmarks.exe`]: BYTES }, ctx: { home, os: { ...OS, userInfo: () => ({ username: 'mark' }) } }, env: { USERNAME: 'mark', USERPROFILE: home } });
+  const r = s.build();
+  assert.deepEqual(r.refused, []);
+  assert.ok(read(r, 'forum-post.md').includes('bookmarks.exe'));
+  assert.ok(read(r, 'forum-post.md').includes('<USER> sync'));
+  assert.ok(r.warnings.length > 0);
+});
+
+test('m5: folders of scheduled tasks that are not of the system are left out', (t) => {
+  const finding = FINDING();
+  finding.evidence.autostart = [{ kind: 'scheduled-task', name: 'a1', location: '\\Some Client\\', enabled: true }, { kind: 'scheduled-task', name: 'a2', location: '\\Microsoft\\Windows\\Chkdsk\\', enabled: true }];
+  const r = setup(t, { finding }).build();
+  for (const f of SHARED) {
+    assert.ok(!read(r, f).includes('Some Client') && read(r, f).includes('\\Microsoft\\Windows\\Chkdsk\\'), f);
+    assert.ok(read(r, f).includes('\\<FOLDER>\\'), f);
+  }
+});
+
+test('m1, m2: what the pages say about names, kept files and how to start is in the drafts', (t) => {
+  const linux = read(setup(t, { ctx: { platform: 'linux', home: '/home/zoltan' }, files: {} }).build(), 'vendor-submission.md');
+  assert.match(linux, /full name/);
+  assert.match(linux, /Do not publish my name/);
+  const post = read(setup(t).build(), 'forum-post.md');
+  assert.match(post, /BleepingComputer[^\n]*check first/);
+  assert.ok(!/MalwareTips[^\n]*check first/.test(post));
+  assert.match(post, /malwaretips\.com\/get-help\//);
 });
 
 test('the folder name is made from the file name and is safe everywhere', () => {
@@ -277,7 +423,7 @@ test('findings without a program file get a report and a post, not a file submis
     [{ kind: 'extension', title: 'e', evidence: { signals: ['extension-broad-permissions'], extension: { browser: 'chrome', profile: 'Zoltan Work', id: 'abcdefghijklmnopabcdefghijklmnop', version: '1.2', name: 'Coupon Thing', permissions: ['nativeMessaging', 'odd zoltan'], hostPermissions: ['<all_urls>', 'https://intranet.fjordworks.invalid/*'] } } },
       ['Coupon Thing', 'nativeMessaging', 'abcdefghijklmnopabcdefghijklmnop'], ['Zoltan', 'fjordworks', 'intranet']],
     [{ kind: 'hosts-entry', title: 'h', evidence: { signals: ['hosts-redirect'], hosts: { address: '198.51.100.9', names: ['www.google.com', 'wiki.fjordworks.invalid'], line: '198.51.100.9 www.google.com wiki.fjordworks.invalid', lineNumber: 7 } } },
-      ['www.google.com', '198.51.100.9'], ['fjordworks', 'wiki']],
+      ['google[.]com', '198.51.100.9'], ['fjordworks', 'wiki', 'www.google']],
     [{ kind: 'antivirus-detection', title: 'a', evidence: { signals: ['av-detection'], detections: [{ id: '1', name: 'Trojan:Win32/Invented.B', command: `x ${HOME}` }] } }, ['Trojan:Win32/Invented.B'], ['zoltan']],
     [{ kind: 'shell-rc', title: 's', evidence: { signals: ['shell-rc-download'], autostart: [{ kind: 'shell-rc', name: '.zshrc line 4', location: '/home/zoltan/.zshrc', command: 'x' }] } }, ['.zshrc line 4'], ['zoltan']],
     [{ kind: 'recent-install', title: 'p', evidence: { signals: ['recent-unrecognized'], program: { name: 'Invented Tool', version: '3.1', installDate: '2026-06-10' }, installLocation: `${HOME}\\Private Stuff` } }, ['Invented Tool', '3.1'], ['Private Stuff', 'zoltan']],
@@ -325,7 +471,8 @@ test('forums.json: known shape, https, no duplicates', () => {
   const list = require('../data/forums.json');
   assert.ok(list.length >= 3);
   for (const f of list) {
-    assert.deepEqual(Object.keys(f).sort(), ['for', 'kind', 'name', 'url']);
+    assert.deepEqual(Object.keys(f).filter((k) => k !== 'note').sort(), ['confirmed', 'for', 'kind', 'name', 'url']);
+    assert.equal(typeof f.confirmed, 'boolean');
     assert.match(f.url, /^https:\/\/[^\s]+$/);
     assert.ok(f.for.length && f.for.every((x) => ['windows', 'macos', 'linux', 'any'].includes(x)));
     assert.ok(['help', 'malware-removal'].includes(f.kind));
@@ -344,6 +491,7 @@ function cli(s, args) {
 test('the command prints the folder and the redacted report', async (t) => {
   const s = setup(t);
   delete s.ctx.now;
+  s.ctx.exec = fakeExec(() => ({ stdout: '["Ingrid Moe"]' }));
   s.put(FINDING());
   const { startRun: start } = require('../lib/runs');
   const run = start({ env: s.env, sessionId: 's2', skill: 'security-scan', scope: [], now: new Date() });
@@ -353,11 +501,24 @@ test('the command prints the folder and the redacted report', async (t) => {
   const [first] = r.out.split('\n');
   assert.ok(first.includes(path.join(s.root, 'evidence')), first);
   const rest = r.out.slice(first.length);
-  assert.ok(rest.includes('<HOME>\\AppData\\Roaming\\WinUpd\\x9svc.exe'));
+  assert.ok(rest.includes('<HOME>\\AppData\\Roaming\\<FOLDER>\\x9svc.exe'));
   assert.ok(/before you share/i.test(rest));
   assert.ok(!/zoltan|kestrel|4711/i.test(rest));
   // nothing of it goes to the logs
   for (const f of ['pc-care.log', 'log.jsonl']) assert.ok(!fs.existsSync(path.join(s.root, f)));
+
+  // what the check behind redaction is not sure of is said before the text, with file and line and without the value
+  const odd = FINDING();
+  odd.evidence.autostart[0].name = 'xmoesync';
+  writeAtomic(path.join(runDir(s.env, run.id), 'findings.json'), JSON.stringify({ findings: [odd], scannedAt: new Date().toISOString() }));
+  const warned = await cli(s, ['abc123def4', '--session', 's2']);
+  assert.equal(warned.code, 0, warned.err);
+  const at = warned.out.search(/Check report\.redacted\.md, line \d+/);
+  assert.ok(at > 0 && at < warned.out.indexOf('# `x9svc.exe`'), warned.out.slice(0, 900));
+  assert.ok(!/moe/i.test(warned.out.slice(0, warned.out.indexOf('# `x9svc.exe`'))));
+  // a name that cannot be read is said
+  s.ctx.exec = fakeExec(() => ({ code: 1 }));
+  assert.match((await cli(s, ['abc123def4', '--session', 's2'])).out, /full name of the account could not be read/);
 
   s.ctx.redact = (x) => x;
   const bad = await cli(s, ['abc123def4', '--session', 's2']);

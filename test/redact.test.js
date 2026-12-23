@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { redact, leftovers, sharePath, identityOf } = require('../lib/redact');
 const { codeSpan, writer } = require('../lib/markdown');
+// loaded where they are used, so that a missing one fails its own tests
+const later = (name) => require(`../lib/${name}`);
 
 const U = 'Users';
 const WIN = (user, sep = '\\') => ['C:', U, user].join(sep);
@@ -149,18 +151,24 @@ test('the detector finds what redaction would take out, also written for Markdow
 
 test('a shared path keeps program folders and leaves out folders of the user\'s own', () => {
   for (const [p, want] of [
-    [`${HOME}\\AppData\\Roaming\\WinUpd\\x9.exe`, '<HOME>\\AppData\\Roaming\\WinUpd\\x9.exe'],
+    [`${HOME}\\AppData\\Roaming\\Divorce papers\\x9.exe`, '<HOME>\\AppData\\Roaming\\<FOLDER>\\x9.exe'],
+    [`${HOME}\\AppData\\Local\\Google\\Chrome\\x9.exe`, '<HOME>\\AppData\\Local\\Google\\Chrome\\x9.exe'],
+    [`${HOME}\\AppData\\Local\\Microsoft\\..\\Hidden client\\x9.exe`, '<HOME>\\AppData\\Local\\<FOLDER>\\x9.exe'],
+    ['C:\\Program Files\\..\\Some Client\\x9.exe', 'C:\\<FOLDER>\\x9.exe'],
     [`${HOME}\\Documents\\Divorce papers\\x9.exe`, '<HOME>\\Documents\\<FOLDER>\\x9.exe'],
     ['D:\\Clients\\Some Name\\x9.exe', 'D:\\<FOLDER>\\<FOLDER>\\x9.exe'],
     ['C:\\Program Files\\Invented\\bin\\x9.exe', 'C:\\Program Files\\Invented\\bin\\x9.exe'],
     ['C:\\ProgramData\\Zoltan\\x9.exe', 'C:\\ProgramData\\<USER>\\x9.exe'],
+    ['C:\\ProgramData\\Some Client\\x9.exe', 'C:\\ProgramData\\<FOLDER>\\x9.exe'],
     ['\\\\nas07\\pub\\private\\x9.exe', '\\\\<HOST>\\<SHARE>\\<FOLDER>\\x9.exe'],
-    [`${WIN('Public')}\\Secret\\x9.exe`, `${WIN('Public')}\\Secret\\x9.exe`],
+    [`${WIN('Public')}\\Secret\\x9.exe`, `${WIN('Public')}\\<FOLDER>\\x9.exe`],
   ]) assert.equal(sharePath(p, ID), want, p);
   const mac = { ...ID, platform: 'darwin', home: `/${U}/zoltan` };
   assert.equal(sharePath(`/${U}/zoltan/Library/LaunchAgents/a.plist`, mac), '<HOME>/Library/LaunchAgents/a.plist');
   assert.equal(sharePath('/Volumes/Zoltans disk/a', mac), '/<FOLDER>/<FOLDER>/a');
   assert.equal(sharePath('/usr/local/bin/a', mac), '/usr/local/bin/a');
+  assert.equal(sharePath('/usr/../Secret/a', mac), '/<FOLDER>/a');
+  assert.equal(sharePath(`/${U}/zoltan/.config/Some Client/a`, mac), '<HOME>/.config/<FOLDER>/a');
 });
 
 test('who this PC belongs to is read from the system, its folders and its network cards', () => {
@@ -192,4 +200,87 @@ test('scanned text is inert in Markdown and in forum code', () => {
   const out = md`# T ${'<img src=x>'} ${inner} ${7}`;
   assert.equal(out.text, '# T `<IMG SRC=X>` in `B` 7');
   assert.ok(!/IMG|B|7/.test(out.own));
+});
+
+test('I3: short parts of a name, letters with a stroke, and other spellings', () => {
+  const moe = { ...ID, users: ['Ingrid Moe'] };
+  cases([
+    ['Moe_Setup.exe', '<USER>_Setup.exe'], ['Backup for Moe', 'Backup for <USER>'], ['moe-tool.moe', '<USER>-tool.<USER>'], ['MoeSetup.exe', '<USER>Setup.exe'], ['MOESetup.exe', '<USER>Setup.exe'], ['getMoeFile', 'get<USER>File'],
+    ['amoeba smoek', 'amoeba smoek'], ['IngridMoe', '<USER>'],
+  ], moe);
+  cases([['Moe tools', '<USER> tools']], { ...ID, username: 'IngridMoe', home: WIN('IngridMoe') });
+  cases([['Tools for the test of Ann', 'Tools for the test of <USER>']], { ...ID, users: ['Test The Ann'] });
+  cases([['\u674e\u660e tool', '<USER> tool']], { ...ID, users: ['Wang \u674e\u660e'] });
+  const dang = { ...ID, users: ['\u0111\u1eb7ng'] };
+  cases([['DangSetup.exe', '<USER>Setup.exe'], ['\u0110\u1eb6NG', '<USER>']], dang);
+  const mu = { ...ID, username: 'M\u00fcller', home: WIN('M\u00fcller') };
+  cases([['Mueller.exe', '<USER>.exe'], ['Muller.exe', '<USER>.exe'], ['M%FCller', '<USER>'], ['M%C3%BCller', '<USER>'], ['%C3%BC M%FCller', '%C3%BC <USER>'], ['MU\u0308LLER', '<USER>']], mu);
+  cases([['M\u00fcller.exe', '<USER>.exe'], ['Muller x', '<USER> x']], { ...ID, username: 'mueller', home: WIN('mueller') });
+  for (const [name, text] of [['S\u00f8rensen', 'soerensen sorensen'], ['\u00c6gir', 'aegir'], ['\u0152uvrard', 'oeuvrard'], ['\u00deorvald', 'thorvald'], ['Gu\u00f0run', 'gudrun'], ['Wei\u00dfkopf', 'weisskopf']]) {
+    assert.equal(redact(text, { ...ID, users: [name] }).replace(/<USER>/g, '').trim(), '', name);
+  }
+});
+
+test('I4: the check behind redaction shares none of its code and knows every spelling', () => {
+  const { lastCheck, knownOf } = later('lastcheck');
+  const known = knownOf({ ...ID, usernames: ['zoltan'], hostnames: ['KESTREL-PC'], homes: [HOME], users: ['Ingrid Moe', 'M\u00fcller', 'mark'] });
+  const kindsOf = (text, own = '') => lastCheck(text, own, known).map((x) => `${x.certain ? 'sure' : 'unsure'} ${x.line}`);
+  for (const text of ['z.o.l.t.a.n', 'xxzoltanxx', 'ZOLT\u00c1N', 'z%6fltan', 'Mueller', 'muller', 'M%FCller', 'fjord-works', 'myKestrelbox', '203.0.113.77', '203-0-113-77', '02 00 5E 10 20 30', 'fe80::1234']) assert.deepEqual(kindsOf(`a\n${text}`), ['sure 2'], text);
+  for (const text of ['xmoex', 'bookmarks', 'mark']) assert.deepEqual(kindsOf(text), ['unsure 1'], text);
+  for (const text of ['a plain line', '<USER> <HOST>\\<SHARE>', '1203.0.113.770', '']) assert.deepEqual(kindsOf(text), [], text);
+  // our own words are not what is looked for, only what comes on top
+  assert.deepEqual(kindsOf('mark this', 'mark this'), []);
+  assert.deepEqual(kindsOf('mark this mark', 'mark this '), ['unsure 1']);
+  // the source says so too
+  assert.ok(!/require\('\.\/redact'\)/.test(require('fs').readFileSync(require.resolve('../lib/lastcheck'), 'utf8')));
+});
+
+test('I4: the full name of the account is asked of the system, and that it is not known is said', async () => {
+  const { fullNamesOf } = later('accountname');
+  const { fakeExec } = require('./helpers/fake-exec');
+  assert.deepEqual(await fullNamesOf({ platform: 'win32', exec: fakeExec(() => ({ stdout: '["Ingrid Moe","Ingrid Moe",""]' })) }), ['Ingrid Moe']);
+  assert.deepEqual(await fullNamesOf({ platform: 'darwin', exec: fakeExec({ 'id -F': { stdout: 'Ingrid Moe\n' } }) }), ['Ingrid Moe']);
+  assert.equal(await fullNamesOf({ platform: 'win32', exec: fakeExec(() => ({ code: 1 })) }), null);
+  assert.equal(await fullNamesOf({ platform: 'win32', exec: fakeExec(() => { throw new Error('x'); }) }), null);
+});
+
+test('I5: links and bare domains are written so that nothing opens them', () => {
+  const { defang } = later('domains');
+  for (const [text, want] of [
+    ['https://evil.invalid/<path left out>', 'hxxps://evil[.]invalid/<path left out>'], ['www.evil.ninja', 'www[.]evil[.]ninja'], ['www.evil.qqq', 'www[.]evil[.]qqq'], ['EVIL.COM', 'EVIL[.]COM'], ['a.b.co.uk:80', 'a[.]b[.]co[.]uk:80'],
+    ['ftp://x', 'fxp://x'], ['steam://run', 'steam[:]//run'], ['javascript:x', 'javascript[:]x'], ['evil.sh', 'evil[.]sh'], ['//evil.com/x', '//evil[.]com/x'], ['m\u00fcnchen.de', 'm\u00fcnchen[.]de'],
+    ['x9svc.exe setup.msi node.js 1.2.3', 'x9svc.exe setup.msi node.js 1.2.3'], ['/opt/x/run.sh', '/opt/x/run.sh'], ['Trojan:Win32/Invented.DE!ml', 'Trojan:Win32/Invented.DE!ml'], ['Trojan:Win32/evil.com', 'Trojan:Win32/evil[.]com'],
+    ['C:\\a\\evil.com', 'C:\\a\\evil[.]com'],
+  ]) {
+    assert.equal(defang(text), want, text);
+    assert.equal(defang(want), want, `twice: ${want}`);
+  }
+  assert.equal(defang('run.sh', { fileName: true }), 'run.sh');
+  assert.equal(defang('evil.com', { fileName: true }), 'evil[.]com');
+});
+
+test('m6: other forms of mail, links without a scheme, wrapped local addresses, spaced card addresses', () => {
+  cases([
+    ['"bob k"@mail.example.invalid x', '<EMAIL> x'], ['bob(at)mail(dot)example(dot)com', '<EMAIL>'], ['bob [at] mail [dot] com', '<EMAIL>'],
+    ['see evil.com/T0/SECRET?x now', 'see evil.com/<path left out> now'], ['evil.co.uk:80/a', 'evil.co.uk:80/<path left out>'],
+    ['2002:c0a8:010a::1', '<LOCAL-IP>'], ['2002:c633:6407::1', '2002:c633:6407::1'], ['02 00 5E 10 20 31 end', '<MAC> end'], ['10 20 30 40 50 60', '10 20 30 40 50 60'],
+    ['C:\\apps\\run.sh', 'C:\\apps\\run.sh'],
+  ]);
+});
+
+test('m8: a name that is an ordinary word is only taken out as a whole word', () => {
+  const mark = { ...ID, username: 'mark', home: WIN('mark') };
+  cases([['bookmarks Marketing mark_tool MarkTool', 'bookmarks Marketing <USER>_tool <USER>Tool']], mark);
+});
+
+test('m9: a very long text neither ends with an error nor takes long', () => {
+  const { maskCommand } = later('mask');
+  const { winCommand, posixLine } = later('scan/security/command');
+  const t = Date.now();
+  redact(`${'a b'.repeat(50000)}%41`, ID);
+  const long = `C:\\apps\\a.exe ${'a'.repeat(32000)}`;
+  maskCommand(long);
+  winCommand(long, {});
+  posixLine(long);
+  assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
 });
