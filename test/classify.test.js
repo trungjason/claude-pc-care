@@ -14,7 +14,7 @@ const LIN = { tool: 'Bash', platform: 'linux', userHome: LIN_HOME, home: LIN_HOM
 const WIN_PS = { tool: 'PowerShell', platform: 'win32', userHome: WIN_HOME, home: WIN_HOME + '\\.pc-care', pluginRoot: WIN_ROOT, env: {} };
 const WIN_BASH = { ...WIN_PS, tool: 'Bash' };
 
-const EMPTY = { destructive: [], interpreter: [], elevation: [], sensitive: [], dataDirWrite: false, pcCare: null };
+const EMPTY = { destructive: [], interpreter: [], elevation: [], sensitive: [], dataDirWrite: false, pcCare: null, pcCareCalls: [] };
 
 // [command, options, expected fields]. An array expects those entries (subset), `[]` expects none,
 // anything else is compared with deepEqual.
@@ -48,6 +48,19 @@ const DESTRUCTIVE = [
   ['sh -lc \'ls; rm x\'', LIN, ['rm']],
   ['eval "rm x"', LIN, ['rm']],
   ['ls; rm x', LIN, ['rm']],
+  ['ufw disable', LIN, ['ufw disable']],
+  ['iptables -F', LIN, ['iptables -F']],
+  ['Remove-NetFirewallRule -Name x', WIN_PS, ['remove-netfirewallrule']],
+  ['Set-NetFirewallProfile -All -Enabled False', WIN_PS, ['set-netfirewallprofile']],
+  ['New-ItemProperty -Path HKCU:\\x -Name y -Value z', WIN_PS, ['new-itemproperty']],
+  ['reg import x.reg', WIN_PS, ['reg import']],
+  ['Remove-AppxPackage x', WIN_PS, ['remove-appxpackage']],
+  ['Uninstall-Package x', WIN_PS, ['uninstall-package']],
+  ['snap remove x', LIN, ['snap remove']],
+  ['flatpak uninstall -y x', LIN, ['flatpak uninstall']],
+  ['dpkg -r x', LIN, ['dpkg -r']],
+  ['rpm -e x', LIN, ['rpm -e']],
+  ['crontab -r', LIN, ['crontab -r']],
   ['ls && rm x', LIN, ['rm']],
   ['false || rm x', LIN, ['rm']],
   ['ls | xargs rm', LIN, ['xargs rm']],
@@ -261,7 +274,7 @@ test('PC_CARE_HOME is the data dir wherever it points', () => {
 test('pcCare: the plugin CLI is recognised and not otherwise classified', () => {
   const got = check(`node "${LIN_ROOT}/bin/pc-care.js" act --session s`, LIN, { destructive: [] });
   assert.deepEqual(got.pcCare, { sub: 'act' });
-  assert.deepEqual(got, { ...EMPTY, pcCare: { sub: 'act' } });
+  assert.deepEqual(got, { ...EMPTY, pcCare: { sub: 'act' }, pcCareCalls: [{ sub: 'act', args: ['--session', 's'], appended: false }] });
 });
 
 const PCCARE = [
@@ -294,14 +307,13 @@ for (const [command, opts, sub] of PCCARE) {
   });
 }
 
-test('pcCare: other scripts, other roots and a missing pluginRoot never match', () => {
-  assert.equal(classify(`node "${LIN_ROOT}/bin/other.js" act`, LIN).pcCare, null);
-  assert.equal(classify(`node "/elsewhere/bin/pc-care.js" act`, LIN).pcCare, null);
-  assert.equal(classify(`node "${LIN_ROOT}/bin/pc-care.js" act`, { ...LIN, pluginRoot: undefined }).pcCare, null);
+test('pcCare: the script is known by its name in any folder; other scripts never match', () => {
+  for (const p of ['/elsewhere/bin/pc-care.js', 'bin/pc-care.js', './bin/pc-care.js', 'pc-care.js', `${LIN_ROOT.toUpperCase()}/bin/pc-care.js`]) {
+    assert.deepEqual(classify(`node "${p}" act`, LIN).pcCare, { sub: 'act' }, p);
+  }
+  for (const p of [`${LIN_ROOT}/bin/other.js`, 'my-pc-care.js', 'pc-care.js.txt', 'pc-care.js/x.js']) assert.equal(classify(`node "${p}" act`, LIN).pcCare, null, p);
   assert.equal(classify(`python "${LIN_ROOT}/bin/pc-care.js" act`, LIN).pcCare, null);
   assert.equal(classify(`echo node "${LIN_ROOT}/bin/pc-care.js" act`, LIN).pcCare, null);
-  // case matters off win32
-  assert.equal(classify(`node "${LIN_ROOT.toUpperCase()}/bin/pc-care.js" act`, LIN).pcCare, null);
 });
 
 test('pcCare: a one-liner or an injected command next to it is still classified', () => {
@@ -312,6 +324,7 @@ test('pcCare: a one-liner or an injected command next to it is still classified'
 });
 
 const BENIGN = [
+  ['ufw status', LIN], ['iptables -L', LIN], ['reg query HKCU', WIN_PS], ['snap list', LIN], ['flatpak list', LIN], ['dpkg -l', LIN], ['rpm -qa', LIN], ['crontab -l', LIN],
   ['ls -la', LIN], ['Get-ChildItem C:\\ -Force', WIN_PS], ['du -sh ~', LIN], ['git status', LIN], ['npm cache verify', LIN],
   ['docker system df', LIN], ['echo rm', LIN], ['echo "rm -rf /"', LIN], ["echo 'rm -rf /'", LIN],
   ['Write-Host "Remove-Item x"', WIN_PS], ["Write-Output 'del x'", WIN_PS], ['echo "a; rm x"', LIN], ['echo a\\; rm x', LIN],

@@ -143,9 +143,6 @@ test('the antivirus scan always asks, wherever its flag stands, for both shells'
     assert.equal(decision(r), 'ask', inside);
     assert.match(reason(r), /antivirus/, inside);
   }
-  const both = g.ask(g.shell(`${g.cli('scan security --session A --av-scan')}; ${g.cli('act --session A')}`));
-  assert.match(reason(both), /antivirus/);
-  assert.match(reason(both), /no approved plan/);
   assert.equal(g.ask(g.shell('echo "pc-care.js scan security --av-scan"')), null);
 });
 
@@ -153,7 +150,7 @@ test('the antivirus scan asks also before the run is open: one line can start th
   const g = setup(t);
   const line = `${g.cli('run start --session B --skill security-scan --scope "C:/"')} && ${g.cli('scan security --session B --av-scan')}`;
   assert.equal(decision(g.ask(g.shell(line, { session_id: 'B' }))), 'ask');
-  for (const other of [g.cli('act --session B'), g.cli('scan security --session B'), `rm -rf x; ${g.cli('report')}`]) assert.equal(g.ask(g.shell(other, { session_id: 'B' })), null, other);
+  for (const other of [g.cli('scan security --session B'), `rm -rf x; ${g.cli('report')}`]) assert.equal(g.ask(g.shell(other, { session_id: 'B' })), null, other);
 });
 
 test('pc-care act asks and lists the plan items and the total', (t) => {
@@ -224,33 +221,99 @@ test('quarantine purge --older-than asks and counts the old batches', (t) => {
   assert.match(reason(g.ask(g.shell(g.cli('quarantine purge --older-than 90d')))), /0 batches older than 90 days/);
 });
 
-test('a riskier pc-care subcommand does not hide an act behind it', (t) => {
+const OWN = /run it on its own, so that the prompt can list the items/;
+const SHELL_TOOLS = ['Bash', 'PowerShell'];
+
+test('A1: act, restore and purge on a line with any other pc-care command are denied', (t) => {
   const g = setup(t);
-  g.approve('a1', 'b2');
-  for (const sep of [';', '&&', '||']) {
-    const r = g.ask(g.shell(g.cli(`quarantine purge --run ${RUN_ID}`) + ` ${sep} ` + g.cli('act --session A')));
-    assert.equal(decision(r), 'ask', sep);
-    assert.match(reason(r), /Title a1/);
-    assert.match(reason(r), /Title b2/);
-    assert.match(reason(r), /no quarantine batch/);
+  g.approve('a1');
+  const risky = ['act --session A', `restore ${RUN_ID}`, `quarantine purge --run ${RUN_ID}`].map(g.cli);
+  const others = ['plan approve b2 --session A', 'report --session A', 'run start --session A --skill disk-cleanup --scope "C:/"', 'act --session A'].map(g.cli);
+  for (const session_id of ['A', 'B']) {
+    for (const tool_name of SHELL_TOOLS) {
+      for (const r of risky) {
+        for (const o of others) {
+          for (const line of [`${o} && ${r}`, `${o}; ${r}`, `${o} | ${r}`, `${o}\n${r}`, `${o} || ${r}`, `${r}; ${o}`, `echo $(${o}); ${r}`, `${r} $(${o})`]) {
+            const d = g.ask(g.shell(line, { tool_name, session_id }));
+            assert.equal(decision(d), 'deny', `${session_id} ${tool_name} ${line}`);
+            assert.match(reason(d), OWN, line);
+          }
+        }
+      }
+    }
   }
-  const both = g.ask(g.shell(g.cli(`restore ${RUN_ID}`) + '; ' + g.cli('act --session A')));
-  assert.match(reason(both), /pc-care restore/);
-  assert.match(reason(both), /Title a1/);
+  const [o, r] = [others[0], risky[0]];
+  for (const line of [`bash -c '${o} && ${r}'`, `bash -c '${o}'; ${r}`, `${o} & ${r}`, `(${o}; ${r})`, `bash <<'E'\n${o}\n${r}\nE`, `echo a | xargs ${o}; ${r}`, `${r}; echo a | xargs ${r}`]) {
+    assert.match(reason(g.ask(g.shell(line))), OWN, line);
+  }
+  assert.match(reason(g.ask(g.shell(`powershell -Command "${o.replace(/"/g, "'")}; ${r.replace(/"/g, "'")}"`, { tool_name: 'PowerShell' }))), OWN);
+});
+
+test('A1: act, restore and purge ask without an open run and from another session, with the items of the named session', (t) => {
+  const g = setup(t);
+  g.approve('a1');
+  g.batch(RUN_ID, '2026-06-01T10:10:10.000Z');
+  for (const tool_name of SHELL_TOOLS) {
+    for (const session_id of ['A', 'B', undefined]) {
+      const say = (args) => {
+        const r = g.ask(g.shell(g.cli(args), { tool_name, session_id }));
+        assert.equal(decision(r), 'ask', `${session_id} ${args}`);
+        return reason(r);
+      };
+      assert.match(say('act --session A'), /Title a1/);
+      assert.match(say('act --session B'), /no open run/);
+      assert.match(say('act'), /no session id/);
+      assert.match(say(`restore ${RUN_ID}`), /2(\.0)? MB/);
+      assert.match(say(`quarantine purge --run ${RUN_ID}`), /cannot be undone/);
+    }
+  }
+  assert.match(reason(g.ask(g.shell(`bash -c "${g.cli('act --session A').replace(/"/g, "'")}"`, { session_id: 'B' }))), /Title a1/);
+});
+
+test('A1, C1: the CLI is recognised by its name, however it is started, with and without a run', (t) => {
+  const g = setup(t);
+  g.approve('a1');
+  const starts = ['pc-care.js', './bin/pc-care.js', 'pc-care', 'node bin/pc-care.js', 'node ./bin/pc-care.js', 'node bin/pc-care', 'cd x && node ./pc-care.js', 'cd "/some/plugin"; node bin/pc-care.js', 'node "/elsewhere/bin/pc-care.js"'];
+  for (const tool_name of SHELL_TOOLS) {
+    for (const session_id of ['A', 'B']) {
+      for (const start of [...starts, ...(tool_name === 'PowerShell' ? ['node .\\bin\\pc-care.js', '& .\\bin\\pc-care.js'] : [])]) {
+        for (const [args, says] of [['act --session A', /Title a1/], [`quarantine purge --run ${RUN_ID}`, /purge/], [`restore ${RUN_ID}`, /restore/], ['scan security --session A --av-scan', /antivirus/]]) {
+          const r = g.ask(g.shell(`${start} ${args}`, { tool_name, session_id }));
+          assert.equal(decision(r), 'ask', `${tool_name} ${session_id} ${start} ${args}`);
+          assert.match(reason(r), says, start);
+        }
+      }
+    }
+  }
+  assert.equal(g.ask(g.shell('grep -rn "act" docs/pc-care.js.md; ls pc-care')), null);
+});
+
+test('A1: what the prompt could not show truthfully is denied: a variable, xargs, another data folder', (t) => {
+  const g = setup(t);
+  g.approve('a1');
+  const act = g.cli('act --session A');
+  for (const line of [`S=B; ${g.cli('act --session $S')}`, `X=act; ${g.cli('$X --session A')}`, g.cli('act --session $(cat id)'), `echo act | xargs ${g.cli('')}`,
+    `echo B | xargs ${g.cli('act --session')}`, `PC_CARE_HOME=/x ${act}`, `export PC_CARE_HOME=/x; ${act}`]) {
+    const r = g.ask(g.shell(line));
+    assert.equal(decision(r), 'deny', line);
+    assert.match(reason(r), /written out in full/, line);
+  }
+  assert.match(reason(g.ask(g.shell(`$env:PC_CARE_HOME = 'C:/x'; ${act}`, { tool_name: 'PowerShell' }))), /written out in full/);
+  // code nobody can read, next to act, could change the plan; alone it asks, open run or not
+  assert.equal(decision(g.ask(g.shell(`python -c "print(1)"; ${act}`))), 'deny');
+  assert.equal(decision(g.ask(g.shell('python -c "run(\'pc-care.js\', \'act\')"', { session_id: 'B' }))), 'ask');
 });
 
 test('a describer that throws keeps the ask and the other reasons', (t) => {
   const g = setup(t);
   g.batch(RUN_ID, '2026-06-01T10:10:10.000Z');
-  g.approve('a1');
   // listing the quarantine blows up, outside the lister's own error handling
   const bad = { ...fs, readdirSync: () => [{ name: RUN_ID, isDirectory() { throw new Error('boom'); } }] };
-  const cmd = 'sudo ' + g.cli(`restore ${RUN_ID}`) + '; ' + g.cli('act --session A');
+  const cmd = 'sudo ' + g.cli(`restore ${RUN_ID}`);
   const r = decide(g.shell(cmd), { ...g.opts, fs: bad });
   assert.equal(decision(r), 'ask');
   assert.match(reason(r), /Elevation requested: sudo/);
   assert.ok(reason(r).includes('pc-care restore: could not describe this action; check before allowing.'));
-  assert.match(reason(r), /Title a1/);
   // control: without the failing fs the restore is described normally
   assert.match(reason(g.ask(g.shell(cmd))), new RegExp(RUN_ID + ' \\(2'));
 });
@@ -364,7 +427,7 @@ test('hook prints nothing when there is no decision', async (t) => {
   assert.deepEqual(h.out, []);
 });
 
-test('hook finds the plugin root itself when CLAUDE_PLUGIN_ROOT is unset', async (t) => {
+test('hook needs no CLAUDE_PLUGIN_ROOT to know its own CLI', async (t) => {
   const g = setup(t, new Date());
   const root = path.join(__dirname, '..');
   const h = hookIo(g.env, JSON.stringify(g.shell(`node "${fwd(root)}/bin/pc-care.js" act --session A`)));
