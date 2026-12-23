@@ -1468,6 +1468,7 @@ test('S4: a path on another computer does not switch off the check of the files 
   // out can itself be run (E12e)
   for (const [args, netDrives, refused] of [
     [`${own},Run ${SHARE}a.txt`, [], true], [`${own},Run ${SHARE}a.dll`, [], false], [`${own},Run Z:\\t\\a.exe`, ['Z:\\'], false], [`${own},Run C:\\sys.\\a.dll`, [], true],
+    [`${SHARE}a.dat,Run ${own}`, [], false], // which one is loaded cannot be told
   ]) {
     const maker = await run(args, { netDrives });
     assert.equal(maker.off, !refused, args);
