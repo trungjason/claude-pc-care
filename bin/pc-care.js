@@ -15,6 +15,8 @@ Commands:
   plan approve|show       Approve findings into the run's plan, or show it
                           (by id, <id>@<action>, tier:<tier> or severity:<sev>)
   act                     Run the approved plan
+  evidence <finding-id>   Collect what is known about a security finding, with drafts to
+                          report it (nothing is sent)
   --version               Print the pc-care version
 `;
 
@@ -27,6 +29,7 @@ const COMMANDS = {
   report: require('../lib/cli/report'),
   plan: require('../lib/cli/plan'),
   act: require('../lib/cli/act'),
+  evidence: require('../lib/cli/evidence'),
   hook: require('../lib/cli/hook'), // internal PreToolUse entry point; deliberately not in USAGE
 };
 

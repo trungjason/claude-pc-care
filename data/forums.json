@@ -1,0 +1,7 @@
+[
+  { "name": "BleepingComputer: Virus, Trojan, Spyware, and Malware Removal Help", "url": "https://www.bleepingcomputer.com/forums/f/22/virus-trojan-spyware-and-malware-removal-help/", "for": ["windows"], "kind": "malware-removal" },
+  { "name": "MalwareTips: Windows Malware Removal Help & Support", "url": "https://malwaretips.com/forums/windows-malware-removal-help-support.10/", "for": ["windows"], "kind": "malware-removal" },
+  { "name": "Microsoft Q&A: Windows for home", "url": "https://learn.microsoft.com/en-us/answers/tags/824/windows-home/", "for": ["windows"], "kind": "help" },
+  { "name": "MacRumors Forums", "url": "https://forums.macrumors.com/", "for": ["macos"], "kind": "help" },
+  { "name": "Ubuntu Community Hub: Support and Help", "url": "https://discourse.ubuntu.com/c/support-and-help/306", "for": ["linux"], "kind": "help" }
+]
