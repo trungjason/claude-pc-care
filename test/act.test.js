@@ -349,36 +349,132 @@ test('delete-permanent removes a tree, never follows a link inside it, and repor
   assert.equal(r.heldBytes, 0);
 });
 
-test('freed bytes: the measured free-space gain when positive, else the reported bytes', async (t) => {
-  const make = (t2, deltas) => {
-    const s = setup(t2);
-    const f = write(path.join(s.dir, 'f.bin'), 'z'.repeat(1000));
-    s.approve([s.finding('ff', [f], [DEL])]);
-    const seq = [...deltas];
-    const stub = Object.create(fs);
-    stub.statfsSync = () => {
-      const v = seq.shift();
-      if (v instanceof Error) throw v;
-      return { bsize: 1, bavail: v };
-    };
-    s.ctx.fs = stub;
-    return s;
+// free space as the given numbers, one for each time it is asked
+const freeSpace = (numbers, base = fs) => {
+  const stub = Object.create(base);
+  stub.asked = [];
+  stub.statfsSync = (root) => {
+    stub.asked.push(root);
+    const v = numbers.shift();
+    if (!Number.isFinite(v)) throw new Error('no statfs');
+    return { bsize: 1, bavail: v };
   };
-  const gain = make(t, [1_000_000, 1_004_000]);
-  assert.equal((await gain.go()).freedBytes, 4000);
-  const loss = make(t, [1_000_000, 999_000]);
-  assert.equal((await loss.go()).freedBytes, 1000);
-  const broken = make(t, [new Error('no statfs'), new Error('no statfs')]);
-  assert.equal((await broken.go()).freedBytes, 1000);
+  return stub;
+};
+
+test('A4: freed now is what was really deleted plus a measured gain of the tools, never an estimate', async (t) => {
+  const run = async (numbers) => {
+    const s = setup(t);
+    const f = write(path.join(s.dir, 'f.bin'), 'z'.repeat(1000));
+    s.ctx.exec = fakeExec({ 'npm cache clean --force': { code: 0 } });
+    s.approve([s.finding('ff', [f], [DEL]), s.finding('fn', [], [NPM], { sizeBytes: 340 })]);
+    s.ctx.fs = freeSpace(numbers);
+    return s.go();
+  };
+  assert.deepEqual(await run([1_000_000, 1_004_000]), { freedBytes: 5000, heldBytes: 0, done: ['ff', 'fn'], skipped: [] });
+  for (const none of [[1_000_000, 999_000], [1_000_000, 1_000_000], [NaN, NaN]]) {
+    const r = await run(none);
+    assert.deepEqual([r.freedBytes, r.unmeasured], [1000, ['fn']]);
+    assert.match(renderActSummary(r), /^Freed now: 1000 B .*\nNo change in free space was measured for: fn$/);
+  }
+});
+
+test('A4: emptying a bin counts only a gain on its own drive', { skip: process.platform !== 'win32' }, async (t) => {
+  for (const [numbers, freed] of [[[100, 700], 600], [[700, 100], 0]]) {
+    const s = setup(t, { scope: driveRoot });
+    s.ctx.exec = fakeExec({ [PS_KEY]: { code: 0 } });
+    s.ctx.fs = freeSpace(numbers);
+    s.approve([s.finding('fb', [], [binFor(s.work)], { sizeBytes: 5000 })], ['fb']);
+    const r = await s.go();
+    assert.deepEqual([r.done, r.freedBytes], [['fb'], freed]);
+    assert.deepEqual([...new Set(s.ctx.fs.asked)].map((x) => x[0].toUpperCase()), [binFor(s.work).drive]);
+  }
+});
+
+test('A4: deleting goes on past files that fail, counts what went and says how many stayed', async (t) => {
+  const s = setup(t);
+  const tree = path.join(s.dir, 'tree');
+  for (const n of ['a', 'b', 'c', 'd']) write(path.join(tree, 'sub', `${n}.bin`), 'x'.repeat(100));
+  const stuck = Object.create(fs);
+  stuck.unlinkSync = (p) => {
+    if (/[ab]\.bin$/.test(p)) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return fs.unlinkSync(p);
+  };
+  s.ctx.fs = stuck;
+  s.approve([s.finding('fd', [tree], [DEL])]);
+  const r = await s.go();
+  assert.deepEqual([r.done, r.freedBytes], [['fd'], 200]);
+  assert.deepEqual(r.skipped, [{ id: 'fd', reason: `partial: ${path.join(tree, 'sub', 'a.bin')}: in-use (+1 more)` }]);
+  assert.deepEqual(fs.readdirSync(path.join(tree, 'sub')), ['a.bin', 'b.bin']);
+  // nothing could be removed: skipped, not done
+  s.approve([s.finding('fd', [tree], [DEL])]);
+  assert.deepEqual(await s.go(), { freedBytes: 0, heldBytes: 0, done: [], skipped: [{ id: 'fd', reason: 'in-use' }] });
+});
+
+test('A2: a file or folder changed after the scan is not deleted for good; the rest is', async (t) => {
+  const s = setup(t);
+  const old = new Date(NOW.getTime() - 48 * 3600 * 1000);
+  const add = (...p) => {
+    const f = write(path.join(s.dir, ...p), 'x'.repeat(10));
+    fs.utimesSync(f, old, old);
+    return f;
+  };
+  const quiet = add('quiet.tmp');
+  const file = add('file.tmp');
+  const deep = add('folder', 'sub', 'deep.tmp');
+  add('folder', 'old.tmp');
+  for (const d of ['folder/sub', 'folder']) fs.utimesSync(path.join(s.dir, d), old, old);
+  const temps = (paths_) => s.finding('ft', paths_, [DEL], { evidence: { entry: 'user-temp', minAgeHours: 24 } });
+  s.approve([temps([quiet, file, path.join(s.dir, 'folder')])]);
+  fs.utimesSync(file, NOW, NOW);
+  fs.utimesSync(deep, NOW, NOW);
+  const r = await s.go();
+  assert.deepEqual([r.done, r.freedBytes], [['ft'], 10]);
+  assert.deepEqual(r.skipped, [{ id: 'ft', reason: `partial: ${file}: changed (+1 more)` }]);
+  assert.ok(fs.existsSync(deep) && fs.existsSync(file) && !fs.existsSync(quiet));
+  // only changed ones left
+  s.approve([temps([file])]);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'ft', reason: 'changed' }]);
+  // a folder that cannot be read to the end is not known to be old
+  fs.utimesSync(deep, old, old);
+  const opendir = async (p) => {
+    if (path.basename(p) === 'sub') throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return fs.promises.opendir(p);
+  };
+  s.ctx.fs = { ...fs, promises: { ...fs.promises, opendir } };
+  s.approve([temps([path.join(s.dir, 'folder')])]);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'ft', reason: 'changed' }]);
+  assert.ok(fs.existsSync(deep));
+});
+
+test('A3: a duplicate is only taken while the copy that is kept is the one of the scan', async (t) => {
+  const changes = {
+    gone: (k) => fs.rmSync(k),
+    'another size': (k) => fs.appendFileSync(k, 'more'),
+    'another time': (k) => fs.utimesSync(k, NOW, NOW),
+    'a folder': (k) => { fs.rmSync(k); fs.mkdirSync(k); },
+    'not recorded': null,
+    same: () => {},
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const s = setup(t);
+    const copy = write(path.join(s.dir, 'copy.bin'), 'same');
+    const kept = write(path.join(s.dir, 'kept.bin'), 'same');
+    const keptMtimeMs = Number(fs.lstatSync(kept, { bigint: true }).mtimeMs);
+    const evidence = { sha256: 'x', kept, ...(change ? { keptSize: 4, keptMtimeMs } : {}) };
+    s.approve([s.finding('dup', [copy], [Q], { kind: 'duplicate', tier: 'yours', evidence })], ['dup']);
+    if (change) change(kept);
+    const r = await s.go();
+    if (name === 'same') assert.deepEqual([r.done, r.skipped], [['dup'], []]);
+    else assert.deepEqual([r.done, r.skipped], [[], [{ id: 'dup', reason: 'kept-copy-changed' }]], name);
+    assert.equal(fs.existsSync(copy), name !== 'same', name);
+  }
 });
 
 test('a quarantine-only act never claims a measured gain', async (t) => {
   const s = setup(t);
   s.approve([s.finding('fa', [write(path.join(s.dir, 'a.txt'))], [Q])]);
-  const seq = [1_000_000, 1_500_000];
-  const stub = Object.create(fs);
-  stub.statfsSync = () => ({ bsize: 1, bavail: seq.shift() });
-  s.ctx.fs = stub;
+  s.ctx.fs = freeSpace([1_000_000, 1_500_000]);
   assert.equal((await s.go()).freedBytes, 0);
 });
 
@@ -403,7 +499,7 @@ test('native-clean runs the finding command through exec; failures skip with a r
   s.ctx.fs = noStat;
   const r = await s.go();
   assert.deepEqual(r.done, ['f1']);
-  assert.equal(r.freedBytes, 340);
+  assert.deepEqual([r.freedBytes, r.unmeasured], [0, ['f1']]);
   assert.deepEqual(r.skipped, [{ id: 'f2', reason: 'e_native_failed' }, { id: 'f3', reason: 'timeout' }, { id: 'f4', reason: 'e_tool_missing' }]);
   assert.deepEqual(ex.calls.map((c) => c.key), ['npm cache clean --force', 'pip cache purge', 'dotnet nuget locals all --clear', 'brew cleanup']);
 });
@@ -448,7 +544,7 @@ test('empty-bin: a run whose scope is only a folder on the drive skips the bin, 
 test('empty-bin on win32 clears only the named drive: a missing or odd drive runs nothing', async () => {
   const ex = fakeExec({ [PS_KEY]: { code: 0 } });
   const lower = await emptyBin({ sizeBytes: 5, action: { type: 'empty-bin', reversible: false, drive: 'd' } }, { platform: 'win32', exec: ex, scope: ['D:\\'], home: WIN_HOME });
-  assert.equal(lower.freedBytes, 5);
+  assert.equal(lower.freedBytes, 0); // what was in the bin is an estimate: act measures
   assert.equal(ex.calls[0].opts.input, 'Clear-RecycleBin -DriveLetter D -Force -ErrorAction SilentlyContinue');
   for (const drive of [undefined, '', 'C:', 'CD', '1', 'C; Remove-Item x', ' C', 7, null]) {
     const ex2 = fakeExec({});

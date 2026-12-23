@@ -208,6 +208,7 @@ test('user Temp: only direct children untouched for 24 h are listed, never the f
   assert.ok(!temps.paths.includes(temp));
   assert.deepEqual(temps.actions, [{ type: 'delete-permanent', reversible: false }]);
   assert.ok(temps.reasons.some((r) => /24 hours/.test(r)));
+  assert.equal(temps.evidence.minAgeHours, 24); // act looks at the age again
   assert.deepEqual(logs, []);
 });
 

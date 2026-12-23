@@ -406,6 +406,7 @@ test('duplicates: two identical 51 MB files are one finding that lists only the 
   assert.ok(f.reasons[0].includes(b), 'the kept copy is named in the reasons');
   assert.ok(!f.paths.includes(b), 'and never listed in paths');
   assert.match(f.evidence.sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual([f.evidence.kept, f.evidence.keptSize, f.evidence.keptMtimeMs], [b, 51 * MB, Number(fs.lstatSync(b, { bigint: true }).mtimeMs)]);
   const o = { platform: process.platform, home, env: {}, scope: [home], finding: f, individuallyPicked: false, action: 'quarantine' };
   assert.equal(isProtected(f.paths[0], o).protected, false);
 });
