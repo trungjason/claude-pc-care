@@ -452,7 +452,8 @@ test('darwin signatures: valid needs a passing verification against an Apple anc
   const signer = 'Developer ID Application: Example (TEAM000000)';
   assert.deepEqual(r.get('/a/good'), { status: 'valid', signer, notarized: true });
   assert.deepEqual(r.get('/a/tool'), { status: 'valid', signer });
-  assert.deepEqual([...r.values()].slice(2).map((v) => v.status), ['invalid', 'invalid', 'unsigned', 'unsigned', 'unknown', 'unknown']);
+  assert.deepEqual([...r.values()].slice(2).map((v) => v.status), ['invalid', 'untrusted', 'unsigned', 'unsigned', 'unknown', 'unknown']);
+  assert.equal(r.get('/a/selfmade').signer, 'Apple');
   const verify = ctx.exec.calls.find((c) => c.args.includes('--verify'));
   assert.ok(verify.args.includes('-R=anchor apple generic'));
   // spctl and --check-notarization may ask Apple's servers
