@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isProtected, isSensitive, isInScope, normalizeTarget } = require('../lib/protect');
+const { isProtected, isSensitive, isInScope, normalizeTarget, protector } = require('../lib/protect');
 
 // Home paths are built from pieces so no personal-path literal lands in the repo (privacy test).
 const WIN_HOME = ['C:', '\\Users\\alice'].join('');
@@ -580,4 +580,101 @@ test('F1 (short names): a real short-name spelling resolves to the long path and
   // The real Windows folder under its short name is still refused.
   const sys = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${process.env.SystemRoot}") do @echo %~sI`], { encoding: 'utf8' }).trim();
   assert.equal(isProtected(path.join(sys, 'System32'), { ...o, scope: ['C:\\'] }).protected, true);
+});
+
+// ---- E1: one checker for a whole scan
+
+const PICKED = { finding: { kind: 'leftover', confidence: 'high' }, individuallyPicked: true, action: 'quarantine' };
+const HOWS = [{}, PICKED, { finding: { kind: 'leftover', confidence: 'medium' }, individuallyPicked: true, action: 'quarantine' }, { ...PICKED, individuallyPicked: false },
+  { finding: { kind: 'program' }, individuallyPicked: true, action: 'uninstall' }, { finding: { kind: 'cache' }, individuallyPicked: false, action: 'delete-permanent' }];
+const PLACES = {
+  win32: ['C:\\', 'D:\\', 'D:\\data\\x', '\\\\server\\share', '\\\\server\\share\\x', 'C:\\PROGRA~1\\x', 'D:\\NOSUCH~7\\x', 'C:\\pagefile.sys', 'D:\\$Recycle.Bin\\x', 'C:\\ProgramData\\Old', 'C:\\Program Files',
+    'C:\\Users', ['C:', 'Users', 'Public', 'x'].join('\\'), ['C:', 'Users', 'bob', 'x'].join('\\'), WIN_HOME, `${WIN_HOME}\\`, `${WIN_HOME}\\AppData\\Local\\Temp\\x`, `${WIN_HOME}\\AppData\\Local\\Old`, `${WIN_HOME}\\OneDrive - Contoso\\Documents\\x`, `${WIN_HOME}\\OneDrive - Contoso`, '%LOCALAPPDATA%\\x', '%NOTHING%\\x', 'C:x', null],
+  darwin: ['/', '/Users', '/Users/Shared/x', ['', 'Users', 'bob', 'x'].join('/'), MAC_HOME, `${MAC_HOME}/Library/Caches/x`, `${MAC_HOME}/LIBRARY/Logs/x`, '/Library/Caches/x', '/opt/x', '/var/tmp/x', '~/dev/x', undefined],
+  linux: ['/', '/home', '/home/bob/x', LIN_HOME, `${LIN_HOME}/.cache/x`, `${LIN_HOME}/documents/x`, '/tmp/x', '/opt/x', '/Etc/x', '$XDG_CACHE_HOME/x', `${LIN_HOME}/a\\`, 7],
+};
+const SCOPED = { win32: [['C:\\', 'D:'], [`${WIN_HOME}\\AppData`], undefined], darwin: [['/'], ['~/Library'], ['/Users']], linux: [['/'], [LIN_HOME], ['/tmp', '/opt']] };
+
+test('E1: a checker gives the same answer as isProtected and isInScope for every rule, whatever was judged before', () => {
+  const reasons = new Set();
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    const places = [...PROTECTED.filter(([pl]) => pl === platform).map(([, p]) => p), ...PLACES[platform]];
+    for (const scope of SCOPED[platform]) {
+      const base = { platform, home: HOMES[platform], env: ENVS[platform], scope };
+      const one = protector(base);
+      for (const how of HOWS) {
+        for (const p of places) {
+          const expected = isProtected(p, { ...base, ...how });
+          reasons.add(expected.reason);
+          assert.deepEqual(one.check(p, how), expected, `${platform} ${p} ${JSON.stringify([scope, how])}`);
+          if (how === HOWS[0]) assert.equal(one.inScope(p), isInScope(p, scope, base), `${platform} ${p} ${scope}`);
+        }
+      }
+    }
+  }
+  // the table reaches every refusal but the one for a link
+  assert.equal(reasons.size, 13, [...reasons].join('\n'));
+  assert.deepEqual(protector({ platform: process.platform === 'linux' ? 'darwin' : 'linux' }).check('/tmp/x'), { protected: true, reason: 'home folder unknown, cannot tell personal folders apart' });
+});
+
+// A real scope with links (junctions on Windows, which need no rights) and a recorded quarantine folder.
+function realWorld(t) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pcc-e1-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const at = (...x) => path.join(root, ...x);
+  for (const d of ['u/home/Documents', 'u/home/.pc-care/quarantine', 'scope/plain', 'outside', 'held']) fs.mkdirSync(at(d), { recursive: true });
+  fs.writeFileSync(at('u/home/.pc-care/quarantine/index.json'), JSON.stringify({ roots: [at('held')] }));
+  const link = (to, from) => fs.symlinkSync(at(to), at(from), 'junction');
+  const base = { home: at('u', 'home'), env: { ...process.env, PC_CARE_HOME: at('u', 'home', '.pc-care') }, scope: [at('scope'), at('held')] };
+  return { at, link, base };
+}
+
+test('E1: links are judged by a checker as by isProtected, and by where they lead at that moment', (t) => {
+  const { at, link, base } = realWorld(t);
+  link('outside', 'scope/out');
+  link('u/home/Documents', 'scope/docs');
+  link('scope/plain', 'scope/in');
+  const one = protector(base);
+  const places = ['scope/out', 'scope/out/x', 'scope/docs', 'scope/docs/x', 'scope/in', 'scope/in/x', 'scope/plain/new/x', 'held/x', 'outside', 'u/home/Documents/x'];
+  for (let round = 0; round < 2; round++) {
+    for (const p of places) {
+      assert.deepEqual(one.check(at(p)), isProtected(at(p), base), p);
+      assert.equal(one.inScope(at(p)), isInScope(at(p), base.scope, base), p);
+    }
+  }
+  assert.equal(one.check(at('scope/in')).protected, false);
+  // the link leads somewhere else now
+  fs.unlinkSync(at('scope/in'));
+  link('outside', 'scope/in');
+  assert.equal(one.check(at('scope/in')).reason, 'link target outside scope');
+  assert.deepEqual(one.check(at('held/x')).reason, 'pc-care quarantine and data folder');
+});
+
+test('E1: the fixed places are resolved once, however many paths are judged', (t) => {
+  const { at, base } = realWorld(t);
+  const real = fs.realpathSync.native;
+  const read = fs.readFileSync;
+  let calls = 0;
+  let index = 0;
+  const count = (fn) => {
+    [calls, index] = [0, 0];
+    fs.realpathSync.native = (...a) => { calls++; return real(...a); };
+    fs.readFileSync = (...a) => { if (path.basename(String(a[0])) === 'index.json') index++; return read(...a); };
+    try {
+      fn();
+    } finally {
+      fs.realpathSync.native = real;
+      fs.readFileSync = read;
+    }
+    return calls;
+  };
+  const one = protector(base);
+  const first = count(() => one.check(at('scope/plain')));
+  assert.ok(first > 10 && index === 1, `${first} ${index}`);
+  // the path itself: its folder, and all of it
+  assert.equal(count(() => { for (let i = 0; i < 1000; i++) assert.equal(one.check(at('scope/plain')).protected, false); }), 2000);
+  assert.equal(index, 0);
+  // the uncached form, which act uses, starts over each time
+  assert.equal(count(() => { isProtected(at('scope/plain'), base); isProtected(at('scope/plain'), base); }), first * 2);
+  assert.equal(index, 2);
 });

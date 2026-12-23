@@ -847,3 +847,14 @@ test('D1: old downloads stop at the budget and say so', async () => {
   assert.ok(cut.findings.length > 0 && cut.findings.length < 600);
   assert.ok(cut.notes.some((x) => /time budget ran out/.test(x)), cut.notes.join('|'));
 });
+
+test('E1: the scanners of one scan share one path checker; another scope gets a new one', () => {
+  const { checkerOf, makeGuard } = require('../lib/scan/disk/common');
+  const ctx = ctxFor({ scope: ['C:\\'] });
+  const one = checkerOf(ctx);
+  assert.equal(makeGuard(ctx, { kind: 'installer' })(H('Downloads\\a.exe')).ok, true);
+  assert.equal(checkerOf(ctx), one);
+  ctx.scope = ['D:\\'];
+  assert.notEqual(checkerOf(ctx), one);
+  assert.equal(makeGuard(ctx, { kind: 'installer' })(H('Downloads\\a.exe')).reason, 'outside the run scope');
+});
