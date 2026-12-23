@@ -447,6 +447,56 @@ test('A2: a file or folder changed after the scan is not deleted for good; the r
   assert.ok(fs.existsSync(deep));
 });
 
+// size and time as the scan records them
+const scanned = (p) => {
+  const st = fs.lstatSync(p, { bigint: true });
+  return { path: p, size: Number(st.size), mtimeMs: Number(st.mtimeMs) };
+};
+
+test('R2: a copy that was edited after the scan is left alone, whatever the action; the other copies are taken', async (t) => {
+  for (const type of ['quarantine', 'delete-permanent']) {
+    for (const edit of [(p) => fs.appendFileSync(p, 'mine'), (p) => fs.utimesSync(p, NOW, NOW)]) {
+      const s = setup(t);
+      const [a, b, kept] = ['a.bin', 'b.bin', 'kept.bin'].map((n) => write(path.join(s.dir, n), 'same'));
+      const k = scanned(kept);
+      const make = (paths_) => s.finding('dup', paths_, [Q], { kind: 'duplicate', tier: 'yours', evidence: { copies: [scanned(a), scanned(b)], kept, keptSize: k.size, keptMtimeMs: k.mtimeMs } });
+      const pick = type === 'quarantine' ? 'dup' : 'dup@delete-permanent';
+      if (type !== 'quarantine') recordNoQuarantine(s, 'dup', [a, b]);
+      s.approve([make([a, b])], [pick]);
+      edit(a);
+      const r = await s.go();
+      assert.deepEqual([r.done, r.skipped], [['dup'], [{ id: 'dup', reason: `partial: ${a}: changed` }]], type);
+      assert.deepEqual([fs.existsSync(a), fs.existsSync(b)], [true, false], type);
+    }
+  }
+  // not recorded: not known to be a copy
+  const s = setup(t);
+  const [a, kept] = ['a.bin', 'kept.bin'].map((n) => write(path.join(s.dir, n), 'same'));
+  const k = scanned(kept);
+  s.approve([s.finding('dup', [a], [Q], { kind: 'duplicate', tier: 'yours', evidence: { kept, keptSize: k.size, keptMtimeMs: k.mtimeMs } })], ['dup']);
+  assert.deepEqual((await s.go()).skipped, [{ id: 'dup', reason: 'changed' }]);
+});
+
+test('R2: a large file, an old installer and build output changed after the scan are not deleted for good', async (t) => {
+  const old = new Date(NOW.getTime() - 500 * 86400000);
+  for (const kind of ['large-file', 'installer', 'build-output']) {
+    const folder = kind === 'build-output';
+    for (const [name, edit] of [['same', () => {}], ['time', (f) => fs.utimesSync(f, NOW, NOW)], ...(folder ? [] : [['size', (f) => { fs.appendFileSync(f, 'more'); fs.utimesSync(f, old, old); }]])]) {
+      const s = setup(t);
+      const file = write(path.join(s.dir, folder ? 'out/sub/f.bin' : 'f.bin'), 'data');
+      const target = folder ? path.join(s.dir, 'out') : file;
+      fs.utimesSync(file, old, old);
+      fs.utimesSync(target, old, old); // out/sub keeps its new time: the scan does not go by it either
+      recordNoQuarantine(s, 'f', [target]);
+      s.approve([s.finding('f', [target], [Q], { kind, tier: 'yours', sizeBytes: 4, evidence: { newestChange: old.toISOString() } })], ['f@delete-permanent']);
+      edit(file);
+      const r = await s.go();
+      assert.deepEqual([r.done, r.skipped], name === 'same' ? [['f'], []] : [[], [{ id: 'f', reason: 'changed' }]], `${kind} ${name}`);
+      assert.equal(fs.existsSync(file), name !== 'same');
+    }
+  }
+});
+
 test('A3: a duplicate is only taken while the copy that is kept is the one of the scan', async (t) => {
   const changes = {
     gone: (k) => fs.rmSync(k),
@@ -461,7 +511,7 @@ test('A3: a duplicate is only taken while the copy that is kept is the one of th
     const copy = write(path.join(s.dir, 'copy.bin'), 'same');
     const kept = write(path.join(s.dir, 'kept.bin'), 'same');
     const keptMtimeMs = Number(fs.lstatSync(kept, { bigint: true }).mtimeMs);
-    const evidence = { sha256: 'x', kept, ...(change ? { keptSize: 4, keptMtimeMs } : {}) };
+    const evidence = { sha256: 'x', copies: [scanned(copy)], kept, ...(change ? { keptSize: 4, keptMtimeMs } : {}) };
     s.approve([s.finding('dup', [copy], [Q], { kind: 'duplicate', tier: 'yours', evidence })], ['dup']);
     if (change) change(kept);
     const r = await s.go();

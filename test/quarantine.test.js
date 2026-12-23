@@ -390,6 +390,21 @@ test('A7: a record whose move never happened is not an item, and does not hide t
   assert.equal(fs.existsSync(batch), false);
 });
 
+test('R3: a record left by a crash before the move goes when the same item is moved later', (t) => {
+  const { work, ctx } = setup(t);
+  const src = path.join(work, 'f.txt');
+  fs.writeFileSync(src, 'xy');
+  const batch = path.join(work, '.pc-care-quarantine', RUN1);
+  fs.mkdirSync(batch, { recursive: true });
+  const stale = { findingId: 'f1', original: src, stored: path.join(batch, 'f1', 'f.txt'), sizeBytes: 2, movedAt: NOW.toISOString(), moving: true };
+  fs.writeFileSync(path.join(batch, 'manifest.json'), JSON.stringify([stale]));
+  q.quarantineItem({ src, runId: RUN1, findingId: 'f1', ctx });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(batch, 'manifest.json'), 'utf8')).length, 1);
+  assert.equal(q.listQuarantine(ctx)[0].sizeBytes, 2);
+  const r = q.restore({ runId: RUN1, ctx });
+  assert.deepEqual([r.restored, r.failed], [[src], []]);
+});
+
 test('A7: a failed move takes its record back and keeps the earlier ones', (t) => {
   const { work, ctx } = setup(t);
   const [a, b] = ['a.txt', 'b.txt'].map((n) => path.join(work, n));
