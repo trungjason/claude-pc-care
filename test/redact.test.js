@@ -241,13 +241,15 @@ test('I4: the full name of the account is asked of the system, and that it is no
   assert.deepEqual(await fullNamesOf({ platform: 'win32', exec: fakeExec(() => ({ stdout: '["Ingrid Moe","Ingrid Moe",""]' })) }), ['Ingrid Moe']);
   assert.deepEqual(await fullNamesOf({ platform: 'darwin', exec: fakeExec({ 'id -F': { stdout: 'Ingrid Moe\n' } }) }), ['Ingrid Moe']);
   assert.equal(await fullNamesOf({ platform: 'win32', exec: fakeExec(() => ({ code: 1 })) }), null);
+  for (const platform of ['win32', 'darwin']) assert.equal(await fullNamesOf({ platform, exec: fakeExec(() => ({ stdout: platform === 'win32' ? '[]' : ' ' })) }), null);
   assert.equal(await fullNamesOf({ platform: 'win32', exec: fakeExec(() => { throw new Error('x'); }) }), null);
 });
 
 test('I5: links and bare domains are written so that nothing opens them', () => {
   const { defang } = later('domains');
   for (const [text, want] of [
-    ['https://evil.invalid/<path left out>', 'hxxps://evil[.]invalid/<path left out>'], ['www.evil.ninja', 'www[.]evil[.]ninja'], ['www.evil.qqq', 'www[.]evil[.]qqq'], ['EVIL.COM', 'EVIL[.]COM'], ['a.b.co.uk:80', 'a[.]b[.]co[.]uk:80'],
+    ['https://evil.invalid/<path left out>', 'hxxps://evil[.]invalid/<path left out>'], ['www.evil.ninja', 'www[.]evil[.]ninja'], ['www.evil.qqq', 'www[.]evil[.]qqq'], ['EVIL.COM', 'EVIL[.]COM'], ['evil\uff0ecom', 'evil[.]com'], ['www\u3002evil\u3002qqq', 'www[.]evil[.]qqq'], ['.evil.com', '.evil[.]com'], ['-evil.com', '-evil[.]com'], ['@evil.com _evil.com', '@evil[.]com _evil[.]com'],
+    ['.www.evil.qqq', '.www[.]evil[.]qqq'], ['http://evil.qqq', 'hxxp://evil[.]qqq'], ['http:\\\\evil.qqq', 'hxxp:\\\\evil[.]qqq'], ['http://evil\uff0eqqq', 'hxxp://evil[.]qqq'], ['a.b.co.uk:80', 'a[.]b[.]co[.]uk:80'],
     ['ftp://x', 'fxp://x'], ['steam://run', 'steam[:]//run'], ['javascript:x', 'javascript[:]x'], ['evil.sh', 'evil[.]sh'], ['//evil.com/x', '//evil[.]com/x'], ['m\u00fcnchen.de', 'm\u00fcnchen[.]de'],
     ['x9svc.exe setup.msi node.js 1.2.3', 'x9svc.exe setup.msi node.js 1.2.3'], ['/opt/x/run.sh', '/opt/x/run.sh'], ['Trojan:Win32/Invented.DE!ml', 'Trojan:Win32/Invented.DE!ml'], ['Trojan:Win32/evil.com', 'Trojan:Win32/evil[.]com'],
     ['C:\\a\\evil.com', 'C:\\a\\evil[.]com'],

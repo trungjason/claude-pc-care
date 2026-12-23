@@ -192,7 +192,7 @@ test('a file in quarantine: the hash of its record, and where it came from is sa
   const s = setup(t);
   const root = 'C:\\.pc-care-quarantine';
   const stored = `${root}\\${s.run.id}\\abc123def4\\x9svc.exe.quarantined`;
-  const entry = { findingId: 'abc123def4', original: SAMPLE, stored, sizeBytes: 77, sha256: 'a'.repeat(64), movedAt: '2026-06-15T23:10:00.000Z', security: true };
+  const entry = { findingId: 'abc123def4', original: SAMPLE, stored, sizeBytes: BYTES.length, sha256: 'a'.repeat(64), movedAt: '2026-06-15T23:10:00.000Z', security: true };
   const disk = (e, more = {}) => diskFs({
     [path.join(s.root, 'quarantine', 'index.json')]: JSON.stringify({ roots: [root] }),
     [`${root}\\${s.run.id}\\manifest.json`]: JSON.stringify([e]), [stored]: BYTES, ...more,
@@ -208,6 +208,29 @@ test('a file in quarantine: the hash of its record, and where it came from is sa
   assert.ok(read(r, 'report.md').includes(stored));
   for (const name of SHARED) assert.ok(!read(r, name).includes('pc-care-quarantine'), name);
   assert.ok(read(r, 'vendor-submission.md').includes('<QUARANTINE>\\x9svc.exe.quarantined'));
+  // T1: a record of another file than the one of the scan, or a copy that cannot be compared: no link
+  for (const [what, e2, more] of [
+    ['another size in the record', { ...entry, sizeBytes: 7777 }, {}], ['no size in the record', { ...entry, sizeBytes: undefined }, {}], ['a newer copy', entry, { [stored]: { text: BYTES, mtimeMs: 9 } }],
+    ['a longer copy', entry, { [stored]: `${BYTES}!` }], ['put back, and replaced since', { ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, { [SAMPLE]: { text: BYTES, mtimeMs: 9 } }],
+    ['put back, and gone', { ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, {}],
+  ]) {
+    s.ctx.fs = disk(e2, more);
+    const u = s.build();
+    assert.equal(JSON.parse(read(u, 'evidence.json')).file.sha256From, 'quarantine-record-unsure', what);
+    assert.ok(!u.files.includes('virustotal.txt'), what);
+    for (const f of SHARED) assert.ok(/may be another version/.test(read(u, f)) && !read(u, f).includes('virustotal.com/gui'), `${what} ${f}`);
+  }
+  const partly = FINDING();
+  partly.evidence.fileState = { ...STATE, mtimeMs: undefined };
+  s.put(partly);
+  s.ctx.fs = disk(entry);
+  assert.ok(!s.build().files.includes('virustotal.txt'), 'a time the scan did not note');
+  const without = FINDING();
+  delete without.evidence.fileState;
+  s.put(without);
+  s.ctx.fs = disk(entry);
+  assert.ok(!s.build().files.includes('virustotal.txt'));
+  s.put(FINDING());
   // no hash in the record: the stored copy is read
   s.ctx.fs = disk({ ...entry, sha256: undefined });
   assert.equal(JSON.parse(read(s.build(), 'evidence.json')).file.sha256, sha(BYTES));
@@ -518,7 +541,7 @@ test('the command prints the folder and the redacted report', async (t) => {
   assert.ok(!/moe/i.test(warned.out.slice(0, warned.out.indexOf('# `x9svc.exe`'))));
   // a name that cannot be read is said
   s.ctx.exec = fakeExec(() => ({ code: 1 }));
-  assert.match((await cli(s, ['abc123def4', '--session', 's2'])).out, /full name of the account could not be read/);
+  assert.match((await cli(s, ['abc123def4', '--session', 's2'])).out, /full name of the account is not known/);
 
   s.ctx.redact = (x) => x;
   const bad = await cli(s, ['abc123def4', '--session', 's2']);
@@ -559,4 +582,33 @@ test('names of the user\'s own folders, a certificate nobody vouches for and oth
     for (const x of ['Divorce', 'Hagen', 'Private Signing']) assert.ok(!text.includes(x), `${name}: ${x}`);
     assert.ok(text.includes('<HOME>\\Documents\\<FOLDER>\\x9svc.exe'), name);
   }
+});
+
+test('T6: a name that ends in a link with a path does not refuse every shared file', (t) => {
+  for (const name of ['see https://evil.example.invalid/a/b', 'see evil.com/a/b', 'https://evil.example.invalid/a`b', 'www.evil.qqq/a']) {
+    const finding = FINDING();
+    finding.evidence.autostart[0].name = name;
+    finding.evidence.program.name = name;
+    const r = setup(t, { finding }).build();
+    assert.deepEqual(r.refused, [], name);
+    for (const f of SHARED) assert.ok(!/invalid\/a|com\/a|qqq\/a|`b/.test(read(r, f)), `${name} ${f}`);
+  }
+});
+
+test('T7: words that are ordinary and a name too give one summary for each file', async (t) => {
+  const home = ['C:', 'Users', 'win'].join('\\');
+  const file = `${home}\\winlogger.exe`;
+  const finding = FINDING();
+  finding.evidence = { path: file, fileState: STATE, signals: ['autostart-unsigned'], signature: { status: 'unsigned' }, autostart: [1, 2, 3].map((n) => ({ kind: 'run-key', name: `Windows part ${n}`, location: 'HKCU', path: file })) };
+  const s = setup(t, { finding, files: { [file]: BYTES }, ctx: { home, os: { ...OS, userInfo: () => ({ username: 'win' }) }, exec: fakeExec(() => ({ stdout: '["Win"]' })) }, env: { USERNAME: 'win', USERPROFILE: home } });
+  const r = s.build();
+  assert.deepEqual(r.refused, []);
+  for (const f of SHARED) {
+    const of = r.warnings.filter((w) => w.file === f);
+    assert.equal(of.length, 1, f);
+    assert.ok(of[0].ordinary && of[0].lines.length > 1, f);
+  }
+  const { out } = await cli(s, ['abc123def4', '--session', 's1']);
+  assert.equal(out.split('\n').filter((l) => l.startsWith('Look through report.redacted.md')).length, 1);
+  assert.ok(!/^Check /m.test(out));
 });
