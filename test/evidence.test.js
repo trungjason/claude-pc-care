@@ -8,6 +8,8 @@ const path = require('path');
 const { buildEvidence, bundleName, MAX_HASH_BYTES } = require('../lib/evidence');
 const { leftovers, identityOf } = require('../lib/redact');
 const { startRun, runDir, writeAtomic } = require('../lib/runs');
+const { quarantineItem, restore, purge } = require('../lib/quarantine');
+const { lookAt } = require('../lib/scan/security/files');
 const { main } = require('../bin/pc-care');
 const { tmpHome } = require('./helpers/tmp');
 const { diskFs } = require('./helpers/disk-fs');
@@ -278,7 +280,7 @@ test('a file over the limit is not read, and the limit is said', (t) => {
 });
 
 test('I1: a file that is not the one of the scan is neither hashed nor linked', (t) => {
-  for (const [what, now] of [['newer', { mtimeMs: 9 }], ['an old time of change', { ctimeMs: 9 }], ['made later', { birthtimeMs: 9 }], ['another file', { ino: 8 }], ['longer', { text: `${BYTES}!` }]]) {
+  for (const [what, now] of [['newer', { mtimeMs: 9 }], ['newer in both', { mtimeMs: 9, ctimeMs: 9 }], ['made later', { birthtimeMs: 9 }], ['another file', { ino: 8 }], ['longer', { text: `${BYTES}!` }]]) {
     const s = setup(t, { files: { [SAMPLE]: { text: BYTES, ...now } } });
     const r = s.build();
     assert.ok(!r.files.includes('virustotal.txt'), what);
@@ -288,6 +290,87 @@ test('I1: a file that is not the one of the scan is neither hashed nor linked', 
     assert.match(read(r, 'report.redacted.md'), /the file changed since the scan/, what);
     assert.match(r.notes.join(' '), /changed since the scan.*scan again/, what);
   }
+});
+
+test('K10: when only the time of change differs, the hash is unsure, the reason is said and there is no link', (t) => {
+  const r = setup(t, { files: { [SAMPLE]: { text: BYTES, ctimeMs: 9 } } }).build();
+  const e = JSON.parse(read(r, 'evidence.json')).file;
+  assert.deepEqual([e.sha256, e.sha256From, e.changed], [sha(BYTES), 'file-touched', undefined]);
+  assert.ok(!r.files.includes('virustotal.txt'));
+  for (const f of SHARED) {
+    assert.match(read(r, f), /its name, place or permissions changed since the scan/, f);
+    assert.ok(!read(r, f).includes('virustotal.com/gui'), f);
+  }
+  assert.match(r.notes.join(' '), /its name, place or permissions changed since the scan.*scan again/);
+});
+
+// the real move and the real way back, on this disk
+async function movedForReal(t, names = ['x9svc.exe']) {
+  const s = setup(t);
+  const work = path.join(s.root, 'work');
+  fs.mkdirSync(work);
+  const ctx = { env: s.env, platform: process.platform, home: s.root, now: NOW, fs, os: OS, volumeRoot: work };
+  const files = names.map((n) => path.join(work, n));
+  files.forEach((f) => fs.writeFileSync(f, BYTES));
+  const finding = FINDING();
+  finding.evidence.path = files[0];
+  finding.evidence.fileState = (await lookAt({ fs }, files[0])).state;
+  s.put(finding);
+  await new Promise((done) => { setTimeout(done, 30); }); // so that the move has another time than the file
+  files.forEach((src, i) => quarantineItem({ src, runId: s.run.id, findingId: i ? `other${i}` : finding.id, ctx, security: true, seal: true }));
+  const build = () => buildEvidence({ env: s.env, sessionId: 's1', findingId: finding.id, ctx });
+  return { ...s, ctx, file: files[0], batch: path.join(work, '.pc-care-quarantine', s.run.id), back: (ids) => restore({ runId: s.run.id, ids, ctx }), build, finding };
+}
+const fileOf = (r) => JSON.parse(read(r, 'evidence.json')).file;
+
+test('K10: the only item of a run, put back unchanged, keeps its hash and its link', async (t) => {
+  const s = await movedForReal(t);
+  assert.equal(fileOf(s.build()).sha256From, 'quarantine-record');
+  assert.deepEqual(s.back([s.finding.id]).restored, [s.file]);
+  assert.ok(!fs.existsSync(s.batch), 'nothing is left in the quarantine');
+  const r = s.build();
+  assert.deepEqual([fileOf(r).sha256, fileOf(r).sha256From, fileOf(r).quarantine], [sha(BYTES), 'quarantine-record', undefined]);
+  assert.ok(r.files.includes('virustotal.txt'));
+  // moved a second time and put back again
+  quarantineItem({ src: s.file, runId: s.run.id, findingId: s.finding.id, ctx: s.ctx, security: true, seal: true });
+  assert.ok(fileOf(s.build()).quarantine);
+  s.back([s.finding.id]);
+  assert.ok(s.build().files.includes('virustotal.txt'));
+  // replaced afterwards: the record is of another file
+  fs.writeFileSync(s.file, `${BYTES}!`);
+  const later = s.build();
+  assert.equal(fileOf(later).sha256From, 'quarantine-record-unsure');
+  assert.ok(!later.files.includes('virustotal.txt'));
+});
+
+test('K10: the record also outlives the rest of the batch when that is emptied', async (t) => {
+  const s = await movedForReal(t, ['x9svc.exe', 'other.exe']);
+  s.back([s.finding.id]);
+  assert.ok(s.build().files.includes('virustotal.txt'));
+  assert.equal(purge({ runId: s.run.id, ctx: s.ctx }).purged.length, 1);
+  assert.ok(s.build().files.includes('virustotal.txt'));
+});
+
+test('K10: items put back one after the other each keep their record', async (t) => {
+  const s = await movedForReal(t, ['x9svc.exe', 'other.exe']);
+  s.back([s.finding.id]);
+  s.back(['other1']);
+  assert.ok(!fs.existsSync(s.batch));
+  assert.ok(s.build().files.includes('virustotal.txt'));
+});
+
+test('K10: a record that cannot be kept in the run stays in the quarantine; a damaged one is not believed', async (t) => {
+  const s = await movedForReal(t);
+  const real = s.ctx.fs;
+  s.ctx.fs = { ...real, renameSync: (a, b) => { if (String(b).endsWith('put-back.json')) throw new Error('disk full'); return real.renameSync(a, b); } };
+  assert.deepEqual(s.back([s.finding.id]).failed, []);
+  s.ctx.fs = real;
+  assert.ok(s.build().files.includes('virustotal.txt'));
+  fs.rmSync(s.batch, { recursive: true });
+  fs.writeFileSync(path.join(runDir(s.env, s.run.id), 'put-back.json'), '{"not": "a list"}');
+  assert.equal(fileOf(s.build()).sha256From, 'file-touched');
+  fs.writeFileSync(path.join(runDir(s.env, s.run.id), 'put-back.json'), JSON.stringify([null, { findingId: s.finding.id, original: s.file, stored: 'x', sha256: 'b'.repeat(64), sizeBytes: BYTES.length }]));
+  assert.equal(fileOf(s.build()).sha256From, 'file-touched', 'an entry that was not put back');
 });
 
 test('I1: a file replaced while it is read is not hashed either', (t) => {

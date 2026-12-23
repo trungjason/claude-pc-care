@@ -8,9 +8,11 @@ const { summarizePlan } = require('../lib/plan');
 const { disableAction } = require('../lib/scan/security/actions');
 const { listPersistence, PERSISTENCE_SCRIPT } = require('../lib/scan/security/persistence');
 const { fakeExec } = require('./helpers/fake-exec');
+const { startsIn } = require('../lib/started');
 
 const CMD = 'C:\\Windows\\System32\\cmd.exe';
 const EVIL = 'C:\\apps\\x9\\evil.exe';
+const startedBy = (rest) => startsIn(`${CMD} /c ${rest}`).started.filter((f) => f !== CMD);
 const decoys = (n) => Array.from({ length: n }, (_, i) => `C:\\data\\d${i}.exe`).join(' ');
 
 async function planOfRun(value) {
@@ -185,7 +187,6 @@ test('T2: a command that is too long or too involved to be read whole says so', 
   assert.equal(deep.unread, true);
   const long = shownLine(maskList(['/bin/sh', '-c', `echo ${'a '.repeat(20000)};/opt/x9/evil`]));
   assert.equal(long.unread, true);
-  const { startsIn } = require('../lib/started');
   assert.equal(startsIn(['/bin/sh', '-c', 'a '.repeat(600000)]).unread, true, 'the work for one command is limited');
   assert.equal(startsIn(['/bin/sh', '-c', 'a '.repeat(10000)]).unread, false);
   // an escaped quote does not end the text in quotes
@@ -231,4 +232,32 @@ test('T7: a program named by a variable is said to be one', async () => {
   assert.equal(shownLine(maskList(['/bin/sh', '-c', 'a=/opt/x; $a b'])).variable, true);
   assert.equal(shownLine(maskList(['/bin/sh', '-c', 'echo $a'])).variable, false);
   assert.equal(shownLine(maskCommand(`${CMD} /c %SystemRoot%\\notes.exe %a%`)).variable, false);
+});
+
+test('K10: a built-in word in quotes is the name of a program, also in front of a command', () => {
+  const read = startedBy;
+  assert.deepEqual(read('echo a&"echo" b'), ['echo']);
+  assert.deepEqual(read('echo a&"start" b'), ['start', 'b']);
+  assert.deepEqual(read('echo a&"if" exist x'), ['if']);
+  assert.deepEqual(read('echo a&"for" b'), ['for']);
+  assert.deepEqual(read('echo a&"echo."'), ['echo.']);
+  assert.deepEqual(read('echo a&@"date"/t'), ['date']);
+  // what the quoted word is given is still read
+  assert.ok(read(`echo a&"start" ${EVIL}`).includes(EVIL));
+  assert.deepEqual(startsIn(['/bin/sh', '-c', 'A="b c" /opt/x9/evil']).started, ['/bin/sh', '/opt/x9/evil']);
+  // without quotes they are what they were
+  assert.deepEqual(read('echo a&echo "b"&date/t&if exist "x" echo c&echo.d'), []);
+});
+
+test('K10: a backslash right behind a built-in word is a path, except where the word takes a folder', () => {
+  for (const w of ['date', 'echo', 'type', 'set', 'title', 'ver', 'start', 'if']) assert.deepEqual(startedBy(`echo a&${w}\\hello`), [`${w}\\hello`], w);
+  for (const w of ['cd', 'chdir', 'md', 'mkdir', 'rd', 'rmdir', 'pushd', 'dir', 'CD']) assert.deepEqual(startedBy(`echo a&${w}\\hello`), [], w);
+  for (const c of ['.', ':', ',', '=', '+']) assert.deepEqual(startedBy(`echo a&echo${c}hello`), [], c);
+});
+
+test('K10: a switch of cmd whose value has digits, with /c right behind it', () => {
+  for (const o of ['/t:0a/c', '/T:0A/C', '/d/t:4f/c', '/t:0a /c', '/t:0a/s/c']) {
+    for (const cmd of [CMD, 'cmd']) assert.ok(shownLine(maskCommand(`${cmd} ${o} echo a&${EVIL}`), 10).started.includes(EVIL), o);
+    assert.ok(shownLine(maskCommand(`${CMD}${o} echo a&${EVIL}`), 10).started.includes(EVIL), `glued ${o}`);
+  }
 });
