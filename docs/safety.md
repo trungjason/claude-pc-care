@@ -59,8 +59,10 @@ node bin/pc-care.js quarantine purge --older-than 30d
 ```
 
 - `restore` puts items back. If something new is now at the old place, the item comes back under a new name.
-- What a security run took away comes back only when you name its finding id.
-- `quarantine purge` deletes for good.
+- What a security run took away comes back only when you name its finding id. Its file and its startup entries come
+  back together.
+- `quarantine purge` deletes for good, also what is marked "(from a security check)" in the list.
+- On Linux, a file quarantined from a folder kept in memory (often `/tmp`) is lost at the next restart; the plan says so.
 
 **These can't be undone:** deleting for good (much of the Safe tier, because it rebuilds itself), system clean-up
 commands, Docker clean-ups (prunes), emptied bins, a stopped program (unsaved work is lost) and an uninstall.

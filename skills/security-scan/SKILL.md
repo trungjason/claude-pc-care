@@ -44,7 +44,7 @@ The scan looks at the whole PC; the scope only says where files may be moved to 
 node "${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js" run start --session ${CLAUDE_SESSION_ID} --skill security-scan --scope "C:/"
 ```
 
-Note the run id: undoing needs it. If `Old quarantine:` lines appear, mention them and go on; the `disk-cleanup` skill empties old quarantine.
+Note the run id: undoing needs it. If `Old quarantine:` lines appear, mention them and go on; the `disk-cleanup` skill empties old quarantine. Emptying one marked `(from a security check)` deletes what a security run took away, for good.
 
 ## 2. Scan
 
@@ -68,7 +68,7 @@ Put the report in your reply, verbatim, in a code block: the user cannot see too
 node "${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js" report --session ${CLAUDE_SESSION_ID}
 ```
 
-**The emergency message.** If the antivirus says a threat is still active, a detection is named like ransomware or remote control (Ransom, Backdoor, RAT), or a program for remote access runs that the user did not set up, it may be happening now. Put all of this under the report in one message, because going offline also cuts you off:
+**The emergency message.** (Not for `av-test-file`, the EICAR test file that antivirus programs report on purpose.) If the antivirus says a threat is still active, a detection is named like ransomware or remote control (Ransom, Backdoor, RAT), or a program for remote access runs that the user did not set up, it may be happening now. Put all of this under the report in one message, because going offline also cuts you off:
 
 1. Disconnect from the network now: cable out, Wi-Fi off. You cannot answer until it is back.
 2. Do not switch the PC off, do not pay anybody, type no passwords on it.
@@ -105,7 +105,7 @@ A finding offers only what is under its `actions` in `report --json`, often not 
 |---|---|---|
 | `<id>@disable-autostart` | Its startup entries are switched off. A program that is running usually keeps running. | Yes |
 | `<id>@stop-process` | Its processes are asked to close, and ended by force after 5 seconds. Say before the yes that unsaved work in them is lost. | No |
-| `<id>@quarantine-file` | The file is moved aside under a name nothing opens. Stop it first, or it keeps running. | Yes |
+| `<id>@quarantine-file` | The file is moved aside under a name nothing opens. Stop it first, or it keeps running. After it, `uninstall` is not possible until the file is put back: choose one of the two. | Yes |
 | `<id>@uninstall` | Windows: the program's own uninstaller is started. macOS: the app goes to quarantine, or Homebrew removes it. Linux: nothing is run, the user gets the command. Only on a separate yes, and never as the first step. | No; an app in quarantine: yes |
 
 A plan holds one action for each id, so each step is its own approval and its own `act`:
@@ -131,7 +131,7 @@ If the permission prompt was declined, `act` did not run and nothing was changed
 | an uninstall | Say what the line says: `started …` is not finished, the user completes it in its window. Then offer a new scan. |
 | any other reason | Report it as it is. Do not do it another way. |
 
-To undo, always with the id (without one, nothing from a security run comes back):
+To undo, always with the id (without one, nothing from a security run comes back). It brings the file back and switches the startup entries on again, both together; say so before you run it:
 
 ```
 node "${CLAUDE_PLUGIN_ROOT}/bin/pc-care.js" restore <run-id> <id>

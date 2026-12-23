@@ -217,3 +217,20 @@ test('CLI run start: repeating --session or --skill says "given more than once"'
     assert.doesNotMatch(c.err.join(''), /required/);
   }
 });
+
+test('B7: what a run writes is for the user alone', (t) => {
+  const env = envFor(t);
+  const seen = [];
+  const real = { mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, appendFileSync: fs.appendFileSync };
+  t.after(() => Object.assign(fs, real));
+  fs.mkdirSync = (p, o) => { seen.push(['dir', o && o.mode]); return real.mkdirSync(p, o); };
+  for (const name of ['writeFileSync', 'appendFileSync']) fs[name] = (p, d, o) => { seen.push(['file', o && o.mode]); return real[name](p, d, o); };
+  const run = startRun({ env, sessionId: 's1', skill: 'disk-cleanup', scope: ['/'], now: T0 });
+  endRun({ env, sessionId: 's1', now: T0 });
+  Object.assign(fs, real);
+  assert.ok(seen.filter(([what]) => what === 'dir').length >= 2 && seen.some(([what]) => what === 'file'));
+  for (const [what, mode] of seen) assert.equal(mode, what === 'dir' ? 0o700 : 0o600);
+  if (process.platform === 'win32') return;
+  assert.equal(fs.statSync(runDir(env, run.id)).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(runDir(env, run.id), 'run.json')).mode & 0o777, 0o600);
+});

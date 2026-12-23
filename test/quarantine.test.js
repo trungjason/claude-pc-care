@@ -560,3 +560,23 @@ test('usage mentions quarantine and restore', async () => {
   assert.match(c.err.join(''), /quarantine list\|purge/);
   assert.match(c.err.join(''), /restore <run-id>/);
 });
+
+test('B4: batches that hold something of a security check say so in both lists, until it is put back', async (t) => {
+  const { env, work, ctx } = setup(t);
+  const file = path.join(work, 'x9svc.exe');
+  fs.writeFileSync(file, 'x');
+  const old = { ...ctx, now: new Date(NOW.getTime() - 31 * DAY) };
+  q.quarantineItem({ src: file, runId: RUN1, findingId: 'f1', ctx: old, security: true });
+  quarantineAt(ctx, work, RUN2, 'plain.txt', 31, 'a');
+  const lines = async (...args) => {
+    const c = capture(env);
+    assert.equal(await main(args, c.io), 0);
+    return Object.fromEntries([RUN1, RUN2].map((id) => [id, c.out.join('').split('\n').find((l) => l.includes(id)) || '']));
+  };
+  const listed = await lines('quarantine', 'list');
+  assert.match(listed[RUN1], /\(from a security check\)$/);
+  assert.doesNotMatch(listed[RUN2], /security/);
+  const started = await lines('run', 'start', '--session', 's1', '--skill', 'disk-cleanup', '--scope', work);
+  assert.match(started[RUN1], /^Old quarantine: .*\(from a security check\).*cannot be undone/);
+  assert.doesNotMatch(started[RUN2], /security|undone/);
+});
