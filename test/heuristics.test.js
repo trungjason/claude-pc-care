@@ -1197,6 +1197,33 @@ test('R9: a command that was not judged is listed with its pid and masked comman
   assert.match(renderSecurity(r), /report --json/);
 });
 
+test('E11: a command that is too long to be judged whole is said, for startup entries and running shells', async () => {
+  const r = await world({ entries: [auto('C:\\apps\\long.exe', { name: 'Longone', overlong: true })], sigs: { 'C:\\apps\\long.exe': DEV } });
+  assert.deepEqual(r.notChecked.map((x) => [x.name, /too long/.test(x.why)]), [['Longone', true]]);
+  assert.match(r.notes.join('\n'), /too long to be judged whole: Longone/);
+  assert.equal(r.partial, true);
+  const p = proc(`${SYS}cmd.exe`, { commandLine: `cmd.exe /c echo ${'-v '.repeat(3000)}` });
+  const run = await world({ procs: [p], sigs: { [p.path]: MS } });
+  assert.ok(run.notChecked.some((x) => x.pid === p.pid && /too long/.test(x.why)), JSON.stringify(run.notChecked));
+});
+
+test('E12d: a title with a long path keeps the file name, and every cut name is marked', async () => {
+  const LEFT_OUT = / \.\.\. \(\d+ characters? left out\)/;
+  const deep = `C:\\apps\\${'d\\'.repeat(250)}x9svc.exe`;
+  const f = byPath(await world({ procs: [proc(deep)], sigs: { [deep]: UNSIGNED } }), deep);
+  assert.match(f.title, LEFT_OUT);
+  assert.match(f.title, /\\x9svc\.exe\)/);
+  const entry = auto(PS, { name: 'n'.repeat(200), location: `C:\\apps\\${'d\\'.repeat(250)}start.lnk`, suspect: 'encoded PowerShell' });
+  const [c] = (await world({ entries: [entry], sigs: { [PS]: MS } })).findings;
+  assert.match(c.title, /n{150} \.\.\. \(50 characters left out\)/);
+  assert.match(c.title, /start\.lnk\)/);
+  const long = `${'m'.repeat(200)}.exe`;
+  const r = await world({ procs: [{ ...proc(`C:\\apps\\${long}`), path: null }] });
+  assert.match(r.notChecked[0].name, /m{150} \.\.\. \(54 characters left out\)/);
+  const unread = await world({ procs: [proc(`C:\\apps\\${long}`)] });
+  assert.match(unread.notes.join('\n'), /m{100} \.\.\. \(104 characters left out\)/);
+});
+
 test('R9: report prints a security run again', async (t) => {
   const { startRun, runDir } = require('../lib/runs');
   const env = { PC_CARE_HOME: path.join(tmpHome(t), 'data') };

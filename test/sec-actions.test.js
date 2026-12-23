@@ -1464,10 +1464,14 @@ test('S4: a path on another computer does not switch off the check of the files 
     assert.ok(!asked.some((p) => p.includes('host.example') || p.includes('Z:') || p.includes('sys.')), asked.join());
     return { off: m.changes.length === 1, why: reason(r) };
   };
-  for (const [args, netDrives] of [[`${own},Run ${SHARE}a.dll`, []], [`${own},Run Z:\\t\\a.dll`, ['Z:\\']], [`${own},Run C:\\sys.\\a.dll`, []]]) {
+  // the last item: whether the maker's signature on the local file is enough to refuse. It is not when what is left
+  // out can itself be run (E12e)
+  for (const [args, netDrives, refused] of [
+    [`${own},Run ${SHARE}a.txt`, [], true], [`${own},Run ${SHARE}a.dll`, [], false], [`${own},Run Z:\\t\\a.exe`, ['Z:\\'], false], [`${own},Run C:\\sys.\\a.dll`, [], true],
+  ]) {
     const maker = await run(args, { netDrives });
-    assert.equal(maker.off, false, args);
-    assert.match(maker.why, /^system-entry/, args);
+    assert.equal(maker.off, !refused, args);
+    if (refused) assert.match(maker.why, /^system-entry/, args);
     assert.equal((await run(args, { netDrives, signer: 'Invented Tools Ltd' })).off, true, args);
     assert.match((await run(args, { netDrives, signer: 'broken' })).why, /^not-checked/, args);
     assert.match((await run(args, { netDrives, lstat: () => { throw Object.assign(new Error('x'), { code: 'EACCES' }); } })).why, /^not-checked/, args);
