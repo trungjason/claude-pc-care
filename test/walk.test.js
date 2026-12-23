@@ -92,8 +92,12 @@ test('a chmod 000 directory is skipped on POSIX', { skip: process.platform === '
   put(root, 'locked/secret.bin', 99);
   const locked = path.join(root, 'locked');
   fs.chmodSync(locked, 0o000);
-  t.after(() => fs.chmodSync(locked, 0o755));
-  const r = await sizeOf(root, { fs });
+  let r;
+  try {
+    r = await sizeOf(root, { fs });
+  } finally {
+    fs.chmodSync(locked, 0o755); // before the tree is removed: that hook runs first
+  }
   assert.equal(r.skippedDirs, 1);
   assert.equal(r.bytes, 5);
 });

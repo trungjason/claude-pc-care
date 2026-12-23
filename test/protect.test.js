@@ -529,6 +529,8 @@ test('F1 (short names): a short-name spelling of a protected folder is protected
     WIN_HOME.replace('alice', 'ALICE~1') + '\\Documents\\a.docx',
     'C:\\Windows\\SYSTEM~1\\x',
   ]) {
+    // On this host the short name can belong to another folder (C:\WindowsAzure is WINDOW~1): then it is judged as that one.
+    if (/WINDOW~1/.test(p) && process.platform === 'win32' && fs.existsSync('C:\\WINDOW~1') && !/^C:\\Windows$/i.test(fs.realpathSync.native('C:\\WINDOW~1'))) continue;
     assert.equal(prot('win32', p, { scope: ['C:\\'] }).protected, true, p);
   }
 });

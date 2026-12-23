@@ -30,7 +30,7 @@ const signed = (signer) => ({ status: 'valid', signer });
 const MS = signed('Microsoft Windows');
 const DEV = signed('Invented Tools Ltd');
 
-let nextPid = 1000;
+let nextPid = 50000000; // higher than any real pid: the scan leaves out its own process (process.pid)
 const proc = (file, over = {}) => ({
   pid: nextPid++, ppid: null, name: path.win32.basename(file), path: file, commandLine: `"${file}"`, user: null, startedAt: STARTED, ...over,
 });
