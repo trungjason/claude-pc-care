@@ -194,7 +194,7 @@ test('a file in quarantine: the hash of its record, and where it came from is sa
   const s = setup(t);
   const root = 'C:\\.pc-care-quarantine';
   const stored = `${root}\\${s.run.id}\\abc123def4\\x9svc.exe.quarantined`;
-  const entry = { findingId: 'abc123def4', original: SAMPLE, stored, sizeBytes: BYTES.length, sha256: 'a'.repeat(64), movedAt: '2026-06-15T23:10:00.000Z', security: true };
+  const entry = { findingId: 'abc123def4', original: SAMPLE, stored, sizeBytes: BYTES.length, sha256: 'a'.repeat(64), ctimeMs: STATE.ctimeMs, movedAt: '2026-06-15T23:10:00.000Z', security: true };
   const disk = (e, more = {}) => diskFs({
     [path.join(s.root, 'quarantine', 'index.json')]: JSON.stringify({ roots: [root] }),
     [`${root}\\${s.run.id}\\manifest.json`]: JSON.stringify([e]), [stored]: BYTES, ...more,
@@ -214,6 +214,9 @@ test('a file in quarantine: the hash of its record, and where it came from is sa
   for (const [what, e2, more] of [
     ['another size in the record', { ...entry, sizeBytes: 7777 }, {}], ['no size in the record', { ...entry, sizeBytes: undefined }, {}], ['a newer copy', entry, { [stored]: { text: BYTES, mtimeMs: 9 } }],
     ['a longer copy', entry, { [stored]: `${BYTES}!` }], ['put back, and replaced since', { ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, { [SAMPLE]: { text: BYTES, mtimeMs: 9 } }],
+    ['another time in the record', { ...entry, ctimeMs: 4 }, {}], ['no time in the record', { ...entry, ctimeMs: undefined }, {}],
+    ['no time in this record nor in the one before', entry, { [`${root}\\${s.run.id}\\manifest.json`]: JSON.stringify([{ ...entry, ctimeMs: undefined }, { ...entry, stored: `${stored}.1`, movedAt: '2026-06-15T23:00:00.000Z', restoredAt: '2026-06-15T23:05:00.000Z' }]) }],
+    ['put back, no time noted', { ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, { [SAMPLE]: BYTES }],
     ['put back, and gone', { ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, {}],
   ]) {
     s.ctx.fs = disk(e2, more);
@@ -236,8 +239,11 @@ test('a file in quarantine: the hash of its record, and where it came from is sa
   // no hash in the record: the stored copy is read
   s.ctx.fs = disk({ ...entry, sha256: undefined });
   assert.equal(JSON.parse(read(s.build(), 'evidence.json')).file.sha256, sha(BYTES));
+  // no hash in the record, and another time than the scan saw: the copy may be another version
+  s.ctx.fs = disk({ ...entry, sha256: undefined, ctimeMs: 4 });
+  assert.equal(JSON.parse(read(s.build(), 'evidence.json')).file.sha256From, 'quarantined-copy-unsure');
   // put back since: moving it changed a time of the file, but its hash was taken when it was moved
-  s.ctx.fs = disk({ ...entry, restoredAt: '2026-06-15T23:20:00.000Z' }, { [SAMPLE]: { text: BYTES, ctimeMs: 5 } });
+  s.ctx.fs = disk({ ...entry, restoredAt: '2026-06-15T23:20:00.000Z', restoredCtimeMs: 5 }, { [SAMPLE]: { text: BYTES, ctimeMs: 5 } });
   const back = JSON.parse(read(s.build(), 'evidence.json')).file;
   assert.deepEqual([back.sha256, back.sha256From], ['a'.repeat(64), 'quarantine-record']);
   // a copy in quarantine that is not the file of the scan is not taken for it
@@ -304,19 +310,32 @@ test('K10: when only the time of change differs, the hash is unsure, the reason 
   assert.match(r.notes.join(' '), /its name, place or permissions changed since the scan.*scan again/);
 });
 
+// a time without fractions, which can be set back exactly
+const WHOLE = new Date('2026-06-01T10:00:00Z');
+// other content of the same size in the same file, with its old time of writing
+function swapped(file) {
+  const text = [...BYTES].reverse().join('');
+  assert.notEqual(text, BYTES);
+  fs.writeFileSync(file, text);
+  fs.utimesSync(file, WHOLE, WHOLE);
+}
+const pause = () => new Promise((done) => { setTimeout(done, 30); });
+
 // the real move and the real way back, on this disk
-async function movedForReal(t, names = ['x9svc.exe']) {
+async function movedForReal(t, names = ['x9svc.exe'], beforeMove = () => {}) {
   const s = setup(t);
   const work = path.join(s.root, 'work');
   fs.mkdirSync(work);
   const ctx = { env: s.env, platform: process.platform, home: s.root, now: NOW, fs, os: OS, volumeRoot: work };
   const files = names.map((n) => path.join(work, n));
   files.forEach((f) => fs.writeFileSync(f, BYTES));
+  files.forEach((f) => fs.utimesSync(f, WHOLE, WHOLE));
   const finding = FINDING();
   finding.evidence.path = files[0];
   finding.evidence.fileState = (await lookAt({ fs }, files[0])).state;
   s.put(finding);
-  await new Promise((done) => { setTimeout(done, 30); }); // so that the move has another time than the file
+  await pause(); // so that the move has another time than the file
+  beforeMove(files[0]);
   files.forEach((src, i) => quarantineItem({ src, runId: s.run.id, findingId: i ? `other${i}` : finding.id, ctx, security: true, seal: true }));
   const build = () => buildEvidence({ env: s.env, sessionId: 's1', findingId: finding.id, ctx });
   return { ...s, ctx, file: files[0], batch: path.join(work, '.pc-care-quarantine', s.run.id), back: (ids) => restore({ runId: s.run.id, ids, ctx }), build, finding };
@@ -341,6 +360,45 @@ test('K10: the only item of a run, put back unchanged, keeps its hash and its li
   const later = s.build();
   assert.equal(fileOf(later).sha256From, 'quarantine-record-unsure');
   assert.ok(!later.files.includes('virustotal.txt'));
+});
+
+test('M2: a file swapped before the move, its size and time of writing kept, is not taken for the one of the scan', async (t) => {
+  const s = await movedForReal(t, ['x9svc.exe'], swapped);
+  for (const when of ['in quarantine', 'put back']) {
+    const r = s.build();
+    assert.equal(fileOf(r).sha256From, 'quarantine-record-unsure', when);
+    assert.ok(!r.files.includes('virustotal.txt'), when);
+    if (when === 'in quarantine') s.back([s.finding.id]);
+  }
+  // moved again: a second move does not make it the file of the scan
+  quarantineItem({ src: s.file, runId: s.run.id, findingId: s.finding.id, ctx: s.ctx, security: true, seal: true });
+  assert.equal(fileOf(s.build()).sha256From, 'quarantine-record-unsure');
+});
+
+test('M2: a file swapped after it was put back is not taken for the one of the scan, also when it is moved again', async (t) => {
+  const s = await movedForReal(t);
+  s.back([s.finding.id]);
+  assert.ok(s.build().files.includes('virustotal.txt'));
+  await pause();
+  swapped(s.file);
+  const r = s.build();
+  assert.equal(fileOf(r).sha256From, 'quarantine-record-unsure');
+  assert.ok(!r.files.includes('virustotal.txt'));
+  quarantineItem({ src: s.file, runId: s.run.id, findingId: s.finding.id, ctx: s.ctx, security: true, seal: true });
+  assert.equal(fileOf(s.build()).sha256From, 'quarantine-record-unsure');
+  s.back([s.finding.id]);
+  assert.equal(fileOf(s.build()).sha256From, 'quarantine-record-unsure');
+});
+
+test('M2: a file changed while its hash is taken for the record is not taken for the one of the scan', async (t) => {
+  const s = await movedForReal(t);
+  s.back([s.finding.id]);
+  const real = s.ctx.fs;
+  let looks = 0;
+  s.ctx.fs = { ...real, lstatSync: (p, ...o) => { const st = real.lstatSync(p, ...o); if (p === s.file && ++looks > 2) st.ctimeMs += 1; return st; } };
+  quarantineItem({ src: s.file, runId: s.run.id, findingId: s.finding.id, ctx: s.ctx, security: true, seal: true });
+  s.ctx.fs = real;
+  assert.equal(fileOf(s.build()).sha256From, 'quarantine-record-unsure');
 });
 
 test('K10: the record also outlives the rest of the batch when that is emptied', async (t) => {

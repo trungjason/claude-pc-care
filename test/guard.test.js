@@ -123,6 +123,39 @@ test('other pc-care subcommands get no decision', (t) => {
   }
 });
 
+test('the antivirus scan always asks, wherever its flag stands, for both shells', (t) => {
+  const g = setup(t);
+  const forms = ['scan security --av-scan --session A', 'scan security --session A --av-scan', 'scan security --session A "--av-scan"', "scan security --session A '--av-scan'",
+    'scan security --session A --av"-scan"', 'scan --av-scan security --session A', 'scan security --session A --av-scan=true', 'scan security --session A --av-scan > out.txt'];
+  for (const tool_name of ['Bash', 'PowerShell']) {
+    for (const args of forms) {
+      const r = g.ask(g.shell(g.cli(args), { tool_name }));
+      assert.equal(decision(r), 'ask', `${tool_name} ${args}`);
+      assert.match(reason(r), /antivirus.*15 minutes.*its own settings/, args);
+    }
+    assert.equal(g.ask(g.shell(g.cli('scan security --session A'), { tool_name })), null, tool_name);
+  }
+  // behind another command on the line, and beside a riskier one
+  assert.equal(decision(g.ask(g.shell(`${g.cli('report --session A')}; ${g.cli('scan security --session A --av-scan')}`))), 'ask');
+  const line = g.cli('scan security --session A --av-scan');
+  for (const inside of [`bash -c '${line}'`, `echo x | xargs ${line}`, `echo $(${line})`]) {
+    const r = g.ask(g.shell(inside));
+    assert.equal(decision(r), 'ask', inside);
+    assert.match(reason(r), /antivirus/, inside);
+  }
+  const both = g.ask(g.shell(`${g.cli('scan security --session A --av-scan')}; ${g.cli('act --session A')}`));
+  assert.match(reason(both), /antivirus/);
+  assert.match(reason(both), /no approved plan/);
+  assert.equal(g.ask(g.shell('echo "pc-care.js scan security --av-scan"')), null);
+});
+
+test('the antivirus scan asks also before the run is open: one line can start the run and scan', (t) => {
+  const g = setup(t);
+  const line = `${g.cli('run start --session B --skill security-scan --scope "C:/"')} && ${g.cli('scan security --session B --av-scan')}`;
+  assert.equal(decision(g.ask(g.shell(line, { session_id: 'B' }))), 'ask');
+  for (const other of [g.cli('act --session B'), g.cli('scan security --session B'), `rm -rf x; ${g.cli('report')}`]) assert.equal(g.ask(g.shell(other, { session_id: 'B' })), null, other);
+});
+
 test('pc-care act asks and lists the plan items and the total', (t) => {
   const g = setup(t);
   g.approve('a1', 'b2');

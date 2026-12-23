@@ -742,6 +742,15 @@ test('quarantine-file: nothing runnable stays, the name and permissions come bac
   }
 });
 
+test('quarantine-file without a place to move to: the file stays, and deleting it is not offered', async (t) => {
+  const s = setup(t, 'win32', { fs: { ...diskFs({ [EVIL]: 'x' }), mkdirSync: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); } } });
+  const f = s.finding('f1', [EVIL], [sealAction(EVIL)]);
+  const r = await s.go(f);
+  assert.equal(reason(r), 'no-quarantine');
+  assert.doesNotMatch(renderActSummary(r), /delete/);
+  assert.throws(() => approvePlan({ env: s.env, sessionId: 's1', selectors: ['f1@delete-permanent'], now: NOW }));
+});
+
 test('quarantine-file refuses protected places, folders and links', async (t) => {
   const link = '/home/alice/.x/l';
   const s = setup(t, 'linux', { fs: diskFs({ '/usr/bin/a': 'x', '/home/alice/.x/d/f': 'x', [link]: { link: '/usr/bin/a' } }) });

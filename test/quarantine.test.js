@@ -158,7 +158,7 @@ test('round trip: a file and a folder come back byte-identical; manifest and res
 
   const manifest = JSON.parse(fs.readFileSync(path.join(root, RUN1, 'manifest.json'), 'utf8'));
   assert.equal(manifest.length, 2);
-  assert.deepEqual(Object.keys(manifest[0]).sort(), ['findingId', 'movedAt', 'original', 'sha256', 'sizeBytes', 'stored']);
+  assert.deepEqual(Object.keys(manifest[0]).sort(), ['ctimeMs', 'findingId', 'movedAt', 'original', 'sha256', 'sizeBytes', 'stored']);
   assert.equal(manifest[0].original, file);
   assert.equal(manifest[0].movedAt, NOW.toISOString());
   assert.equal(manifest[1].sha256, undefined);

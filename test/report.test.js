@@ -112,6 +112,12 @@ test('renderActSummary', () => {
   );
 });
 
+test('renderActSummary: deleting for good is never offered for a security finding', () => {
+  const text = renderActSummary({ freedBytes: 0, heldBytes: 0, skipped: [{ id: 'a1', reason: 'no-quarantine', security: true }] });
+  assert.match(text, /a1: no-quarantine \(.*it is still in its place\)/);
+  assert.doesNotMatch(text, /delete/);
+});
+
 test('renderDisk: findings with no action are shown with their size but not counted as reclaimable', () => {
   const how = 'Clear it by hand: in Xcode open Settings > Locations';
   const out = renderDisk({
