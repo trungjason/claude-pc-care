@@ -1477,6 +1477,8 @@ test('S4: a path on another computer does not switch off the check of the files 
     assert.match((await run(args, { netDrives, signer: 'broken' })).why, /^not-checked/, args);
     assert.match((await run(args, { netDrives, lstat: () => { throw Object.assign(new Error('x'), { code: 'EACCES' }); } })).why, /^not-checked/, args);
   }
+  // T3: an ordinary program of the maker is given a file on another computer: that loads nothing from there
+  assert.match((await run(`${SHARE}a.txt`, { execute: 'C:\\apps\\maker\\tool.exe', files: { 'C:\\apps\\maker\\tool.exe': 'x' } })).why, /^system-entry/);
   // nothing on this computer to look at
   assert.equal((await run(`${SHARE}a.dll,Run`)).off, true);
   // the maker's own PowerShell says nothing about a script on another computer that it runs

@@ -48,7 +48,7 @@ test('I2: also in a short command, where nothing is cut', async () => {
 test('I2: the POSIX reader', () => {
   const evil = '/opt/x9/evil';
   const many = Array.from({ length: 30 }, (_, i) => `/data/d${i}.sh`).join(' ');
-  for (const tail of [`;${evil}`, `; if true;then ${evil}; fi`, `; for i in 1 2;do ${evil};done`, `$(${evil})`, `"$(${evil})"`, `\`${evil}\``, `&&(${evil})`, `|${evil}`, `\n${evil}`, `; A=1 ${evil}`, `; sudo -u nobody ${evil}`, `; ! ${evil}`, `; { ${evil}; }`]) {
+  for (const tail of [`;${evil}`, `; if true;then ${evil}; fi`, `; for i in 1 2;do ${evil};done`, `$(${evil})`, `"$(${evil})"`, `\`${evil}\``, `&&(${evil})`, `|${evil}`, `\n${evil}`, `; A=1 ${evil}`, `; sudo -u nobody ${evil}`, `; ! ${evil}`, `\\";${evil} "x`, `; { ${evil}; }`]) {
     for (const m of [maskCommand(`echo ${many} ${tail}`, { shell: true }), maskList(['/bin/sh', '-c', `echo ${many} ${tail}`])]) {
       const { started, files } = shownLine(m);
       assert.ok(started.includes(evil), `${tail}: ${started}`);
@@ -113,12 +113,12 @@ test('I2: rows of a task with several actions keep the number of programs that a
   const task = (execute, args) => ({ name: 'T', folder: '\\', state: 'Ready', execute, args });
   const scanned = {
     runKeys: [], approved: [], startup: [], classes: [], netDrives: [], errors: [], services: [{ name: 'OtherSvc', path: 'C:\\apps\\s.exe', start: 'Auto', delayed: false }],
-    tasks: [task(EVIL, ''), task(CMD, `/c echo a${Array.from({ length: 14 }, (_, i) => `&C:\\apps\\a rather long folder name to fill the line\\s${i}.exe`.replace(/ /g, '_')).join('')}`)],
+    tasks: [task(EVIL, ''), task(CMD, `/c echo a${Array.from({ length: 14 }, (_, i) => `&C:\\apps\\a rather long folder name to fill the line\\s${i}.exe`.replace(/ /g, '_')).join('')}&%a%&${'cmd /c '.repeat(9)}x`)],
   };
   const exec = fakeExec((cmd, args, opts) => (opts.input === PERSISTENCE_SCRIPT ? { stdout: JSON.stringify(scanned) } : { code: 1 }));
   const rows = await listPersistence({ platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, home: 'C:\\h', isAdmin: false, exec });
   const text = summarizePlan({ items: disableAction(rows.filter((e) => e.name === 'T').slice(0, 1)).map((action) => ({ title: 't', sizeBytes: 0, action })) });
-  assert.match(text, /also runs[^\n]*\n +it starts \d+ more programs that are not named here/);
+  assert.match(text, /also runs[^\n]*\n +it starts \d+ more programs that are not named here\n +it starts a program named by a variable\n +its command is too long or too nested/);
 });
 
 test('m11: the value of an option is not the script a runtime runs', () => {
@@ -164,4 +164,71 @@ test('m11: a part of Windows that a task runs through a COM handler is counted t
   const exec = fakeExec((cmd, args, opts) => (opts.input === PERSISTENCE_SCRIPT ? { stdout: JSON.stringify(scanned) } : { code: 1 }));
   const rows = await listPersistence({ platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, home: 'C:\\h', isAdmin: false, exec });
   assert.deepEqual(rows.filter((e) => e.name === 'T').map((e) => [e.path, e.windowsActions]), [[EVIL, 1]]);
+});
+
+test('T2: 32,000 characters of anything are read well under a second, by every shell', () => {
+  for (const [shell, option] of [['/bin/sh', '-c'], ['/bin/bash', '-c'], ['C:\\apps\\powershell.exe', '-c'], [CMD, '/c']]) {
+    for (const piece of ['\\"', '"', "'", '^', '^"', '(', ')', '&', ' ', '`', '$(', '\\', '"a" ', '" ', "' ", 'a(', '%', 'start ', 'cmd /c ', 'sh -c ', '"&', 'if ']) {
+      const text = `${piece.repeat(Math.floor(32000 / piece.length))}x`;
+      for (const input of [[shell, option, text], [shell, option, `"${text}"`]]) {
+        const t = Date.now();
+        maskList(input);
+        maskCommand(input.join(' '));
+        assert.ok(Date.now() - t < 1000, `${shell} ${piece}: ${Date.now() - t} ms`);
+      }
+    }
+  }
+});
+
+test('T2: a command that is too long or too involved to be read whole says so', async () => {
+  const deep = shownLine(maskList(['/bin/sh', '-c', `${'eval '.repeat(20)}/opt/x9/evil`]));
+  assert.equal(deep.unread, true);
+  const long = shownLine(maskList(['/bin/sh', '-c', `echo ${'a '.repeat(20000)};/opt/x9/evil`]));
+  assert.equal(long.unread, true);
+  const { startsIn } = require('../lib/started');
+  assert.equal(startsIn(['/bin/sh', '-c', 'a '.repeat(600000)]).unread, true, 'the work for one command is limited');
+  assert.equal(startsIn(['/bin/sh', '-c', 'a '.repeat(10000)]).unread, false);
+  // an escaped quote does not end the text in quotes
+  assert.ok(startsIn(['/bin/sh', '-c', 'echo "a\\" b";/opt/x9/evil "x"']).started.includes('/opt/x9/evil'));
+  assert.ok(!shownLine(maskCommand(`${CMD} /c echo a&${EVIL}`)).unread);
+  assert.match(await planOfRun(`${CMD} /c echo ${'a '.repeat(20000)}&${EVIL}`), /^ +its command is too long or too nested to be read whole: it may start other programs too$/m);
+});
+
+test('T4: what cmd keeps together is not taken apart', () => {
+  const read = (rest) => {
+    const m = shownLine(maskCommand(`${CMD} /c ${rest}`), 20);
+    return [m.started.filter((f) => f !== CMD), m.unnamed];
+  };
+  const run = 'C:\\Program Files\\R&D\\run.bat';
+  assert.deepEqual(read(`""${run}" "a & b""`), [[run], 0]);
+  assert.deepEqual(read('echo a ^& b'), [[], 0]);
+  assert.deepEqual(read(`echo a ^& ${EVIL}`), [[], 0]);
+  // but the next shell reads what was escaped for the first
+  assert.deepEqual(read(`cmd /c echo a ^& ${EVIL}`), [['cmd', EVIL], 0]);
+  assert.deepEqual(read('mkdir a & copy b c & del d & title e & echo f & echo.g & set h=1 & md i & move j k & ren l m & type n & rd o & call :p & setlocal'), [[], 0]);
+  // quotes that end early, a glued command inside quotes, and a program with the name of a built-in word
+  assert.ok(read(`"C:\\apps\\a.exe" & "x&${EVIL}"`)[0].includes(EVIL));
+  assert.ok(read(`"echo a&${EVIL}"`)[0].includes(EVIL));
+  assert.deepEqual(read('C:\\apps\\echo.exe'), [['C:\\apps\\echo.exe'], 0]);
+  assert.ok(read('C:\\apps\\start.exe')[0].includes('C:\\apps\\start.exe'));
+  assert.deepEqual(read('"C:\\Program Files\\A\\a.exe" "b c"'), [['C:\\Program Files\\A\\a.exe'], 0]);
+});
+
+test('T5: every way to write the options of cmd', () => {
+  for (const o of ['/c', '/C', '/d/c', '/s/c', '/d /s /c', '/d/s/c', '/v:on/c', '/q /k', '/e:on /r']) {
+    for (const tail of [` echo a&${EVIL}`, `"echo a&${EVIL}"`]) assert.ok(shownLine(maskCommand(`${CMD} ${o}${tail}`), 20).started.includes(EVIL), o + tail);
+  }
+  for (const glued of [`${CMD}/c echo a&${EVIL}`, `${CMD}/c"echo a&${EVIL}"`, `"${CMD}"/c"echo a&${EVIL}"`, `${CMD} /c cmd/c"echo a&${EVIL}"`, `${CMD} /c start/min ${EVIL}`]) assert.ok(shownLine(maskCommand(glued), 20).started.includes(EVIL), glued);
+});
+
+test('T7: a program named by a variable is said to be one', async () => {
+  for (const text of [`${CMD} /c set a=x&%a%`, `${CMD} /c set a=x&call %a% b`, `${CMD} /v:on /c set a=x&!a!`, `${CMD} /c for %i in (a.exe) do %i`, `${CMD} /c C:\\apps\\%a%.exe`]) {
+    assert.match(await planOfRun(text), /^ +it starts a program named by a variable$/m, text);
+  }
+  // the variable of Windows that names cmd itself: what cmd is given is read
+  assert.ok(shownLine(maskCommand(`${CMD} /c %ComSpec% /c echo a&${EVIL}`), 20).started.includes(EVIL));
+  assert.ok(shownLine(maskCommand(`%ComSpec% /c "echo a&${EVIL}"`), 10).started.includes(EVIL));
+  assert.equal(shownLine(maskList(['/bin/sh', '-c', 'a=/opt/x; $a b'])).variable, true);
+  assert.equal(shownLine(maskList(['/bin/sh', '-c', 'echo $a'])).variable, false);
+  assert.equal(shownLine(maskCommand(`${CMD} /c %SystemRoot%\\notes.exe %a%`)).variable, false);
 });
