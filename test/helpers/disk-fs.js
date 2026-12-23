@@ -56,7 +56,7 @@ function diskFs(files = {}, { mode = 0o644 } = {}) {
         if (k !== from && !k.startsWith(`${from}/`)) continue;
         nodes.delete(k);
         nodes.set(to + k.slice(from.length), n);
-        n.ctimeMs = (n.ctimeMs || 0) + 1; // as real systems do
+        if (k === from) n.ctimeMs = (n.ctimeMs || 0) + 1; // as real systems do; what is inside a moved folder keeps its own
       }
     },
     chmodSync(p, m) { get(p).mode = m; },

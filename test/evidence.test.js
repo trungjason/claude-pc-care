@@ -753,3 +753,82 @@ test('T7: words that are ordinary and a name too give one summary for each file'
   assert.equal(out.split('\n').filter((l) => l.startsWith('Look through report.redacted.md')).length, 1);
   assert.ok(!/^Check /m.test(out));
 });
+
+// ---- the final fix wave
+
+test('B2: a shortcut or launch agent that was switched off is not taken for the program', (t) => {
+  const mac = ['', 'Users', 'zoltan'].join('/');
+  const LNK = `${HOME}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\go.lnk`;
+  for (const [platform, file, entry, root, home] of [
+    ['win32', SAMPLE, LNK, 'C:\\', HOME], ['darwin', '/opt/x/worker', `${mac}/Library/LaunchAgents/invalid.example.plist`, '/', mac],
+  ]) {
+    const finding = FINDING();
+    finding.evidence.path = file;
+    const s = setup(t, { finding, files: { [file]: BYTES, [entry]: 'the entry, another file' }, ctx: { platform, home, volumeRoot: root } });
+    const ctx = { ...s.ctx, env: s.env };
+    ctx.fs.mkdirSync(runDir(s.env, s.run.id), { recursive: true }); // where the record of what was put back is kept
+    const move = (src, more) => quarantineItem({ src, runId: s.run.id, findingId: finding.id, ctx, security: true, ...more });
+    const back = () => restore({ runId: s.run.id, ids: [finding.id], ctx });
+    const is = (when, from, quarantined) => {
+      const r = s.build();
+      const e = JSON.parse(read(r, 'evidence.json')).file;
+      assert.deepEqual([e.path, e.sha256, e.sizeBytes, e.sha256From, !!e.quarantine], [file, sha(BYTES), BYTES.length, from, quarantined], `${platform} ${when}`);
+      assert.ok(!read(r, 'report.md').includes('invalid.example.plist') && !read(r, 'report.md').includes('go.lnk'), `${platform} ${when}`);
+    };
+    move(entry);
+    is('switched off only', 'file', false);
+    move(file, { seal: true });
+    is('also in quarantine', 'quarantine-record', true);
+    back();
+    is('both put back', 'quarantine-record', false);
+    const only = setup(t, { finding, files: { [file]: BYTES, [entry]: 'the entry, another file' }, ctx: { platform, home, volumeRoot: root } });
+    const octx = { ...only.ctx, env: only.env };
+    quarantineItem({ src: entry, runId: only.run.id, findingId: finding.id, ctx: octx, security: true });
+    restore({ runId: only.run.id, ids: [finding.id], ctx: octx });
+    const e = JSON.parse(read(only.build(), 'evidence.json')).file;
+    assert.deepEqual([e.sha256, e.sha256From], [sha(BYTES), 'file'], `${platform} the entry put back`);
+  }
+});
+
+test('B2: the record is found whatever the case of the path, except on Linux', (t) => {
+  for (const [platform, file, root, found] of [['win32', SAMPLE, 'C:\\', true], ['darwin', '/opt/x/Worker', '/', true], ['linux', '/opt/x/Worker', '/', false]]) {
+    const finding = FINDING();
+    finding.evidence.path = file.toUpperCase();
+    const s = setup(t, { finding, files: { [file]: BYTES }, ctx: { platform, volumeRoot: root, home: platform === 'win32' ? HOME : '/h' } });
+    quarantineItem({ src: file, runId: s.run.id, findingId: finding.id, ctx: { ...s.ctx, env: s.env }, security: true, seal: true });
+    assert.equal(!!JSON.parse(read(s.build(), 'evidence.json')).file.quarantine, found, platform);
+  }
+});
+
+test('B2: a program inside an app that was moved as a whole is found inside it', (t) => {
+  const app = '/Applications/Invented.app';
+  const file = `${app}/Contents/MacOS/Invented`;
+  const finding = FINDING();
+  finding.evidence.path = file;
+  const s = setup(t, { finding, files: { [file]: BYTES, [`${app}/Contents/Info.plist`]: 'much more text than the program has' }, ctx: { platform: 'darwin', home: '/h', volumeRoot: '/' }, actions: [{ action: 'uninstall', kind: 'app-bundle', outcome: 'done' }] });
+  const ctx = { ...s.ctx, env: s.env };
+  const { stored } = quarantineItem({ src: app, runId: s.run.id, findingId: finding.id, ctx, security: true });
+  const r = s.build();
+  const e = JSON.parse(read(r, 'evidence.json')).file;
+  assert.deepEqual([e.path, e.sha256, e.sizeBytes, e.sha256From, e.quarantine.stored], [file, sha(BYTES), BYTES.length, 'quarantined-copy', `${stored}/Contents/MacOS/Invented`]);
+  assert.match(read(r, 'forum-post.md'), /Its app was moved to quarantine\n/);
+  // another file than the one of the scan
+  ctx.fs.nodes.get(`${stored}/Contents/MacOS/Invented`).ctimeMs = 9;
+  assert.equal(JSON.parse(read(s.build(), 'evidence.json')).file.sha256From, 'quarantined-copy-unsure');
+  ctx.fs.nodes.get(`${stored}/Contents/MacOS/Invented`).ctimeMs = 0;
+  restore({ runId: s.run.id, ids: [finding.id], ctx });
+  const back = s.build();
+  assert.equal(JSON.parse(read(back, 'evidence.json')).file.sha256From, 'file');
+  assert.match(read(back, 'forum-post.md'), /Its app was moved to quarantine, and is not there any more\n/);
+});
+
+test('B3: what was done in part, not confirmed or only started is said that way', (t) => {
+  const said = (x) => read(setup(t, { actions: [{ outcome: 'done', ...x }] }).build(), 'forum-post.md');
+  assert.match(said({ action: 'stop-process' }), /- Its running processes were stopped\n/);
+  assert.match(said({ action: 'stop-process', partial: true }), /- Only some of its running processes were stopped\n/);
+  assert.match(said({ action: 'disable-autostart' }), /- Its startup entries were switched off\n/);
+  assert.match(said({ action: 'disable-autostart', partial: true }), /- Only some of its startup entries were switched off\n/);
+  assert.match(said({ action: 'disable-autostart', unconfirmed: true }), /- Its startup entries were changed, but that they are off could not be confirmed\n/);
+  assert.match(said({ action: 'disable-autostart', unconfirmed: true, partial: true }), /- Only some of its startup entries were changed, and that they are off could not be confirmed\n/);
+  assert.match(said({ action: 'uninstall' }), /- The uninstaller of its program was started\n/);
+});
