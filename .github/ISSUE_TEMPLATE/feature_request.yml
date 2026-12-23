@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest something pc-care should do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Leave out names, computer names and private paths.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?

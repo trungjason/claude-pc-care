@@ -1,0 +1,48 @@
+name: False positive
+description: pc-care flagged something legitimate
+labels: [false-positive]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Replace your user name and computer name with `<user>` and `<pc>`, and remove private folder names.
+        Do not attach `evidence.json`, `report.md` or the file itself.
+  - type: input
+    id: program
+    attributes:
+      label: What is it? (program and publisher, where it comes from)
+    validations:
+      required: true
+  - type: input
+    id: signals
+    attributes:
+      label: Signal ids (from `evidence.signals` in `report --json`)
+      placeholder: unsigned, user-writable-location
+    validations:
+      required: true
+  - type: input
+    id: severity
+    attributes:
+      label: Group (Likely malicious, Suspicious, Worth a look)
+    validations:
+      required: true
+  - type: input
+    id: signer
+    attributes:
+      label: Signer shown, or "none" (remove it if it is your own name)
+  - type: input
+    id: path
+    attributes:
+      label: Path, with names removed
+      placeholder: '%LOCALAPPDATA%\SomeApp\app.exe'
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and pc-care version
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed names and private paths
+          required: true
