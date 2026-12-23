@@ -142,7 +142,7 @@ the guard cannot brick a session; this is a deliberate trade-off and is document
     have no quarantine path (old Docker images, VM snapshots) they are offered, labelled
     "irreversible", and listed separately in the `act` prompt.
   - `empty-recycle-bin` / `empty-trash`: irreversible; asks separately.
-  - `uninstall`: launch the program's official uninstaller (or `winget`/`brew`/package manager).
+  - `uninstall`: launch the program's registered uninstaller (or `brew`/package manager; never through `winget`).
   - `disable-autostart`: disable (not delete) a startup entry, scheduled task, service, login item,
     or launch agent, recording how to re-enable it.
   - `stop-process`: stop a process by PID after re-checking it is the same image path.
