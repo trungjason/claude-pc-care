@@ -3,7 +3,7 @@
 // (Task 19 part 0: E11 and E12). All data invented; nothing is run.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { maskSecrets, maskText } = require('../lib/mask');
+const { maskSecrets, maskText, maskCommand, shownLine } = require('../lib/mask');
 const { summarizePlan } = require('../lib/plan');
 const { renderSecurity } = require('../lib/report');
 const { disableAction } = require('../lib/scan/security/actions');
@@ -118,4 +118,13 @@ test('E12d: names of signed programs in the report mark their cut', () => {
   const f = { id: 'a', severity: 'look', title: 't', reasons: [], actions: [], innocent: 'i', evidence: { path: `C:\\apps\\${name}`, signals: ['user-writable-location'], signature: { status: 'valid' } } };
   assert.match(renderSecurity({ findings: [f] }), /n{80} \.\.\. \(44 characters left out\)/);
   assert.equal(maskText('plain'), 'plain');
+});
+
+test('quotes inside a word behind the end of what is judged: it is shown, and the files in that word are counted', () => {
+  // what a shell makes of a quote inside quotes: '"'"' holds the words around it together as one
+  const q = `'"'"'`;
+  const tail = `x[${q}C:\\one two\\far.exe${q},(${q}run it${q},b)];`;
+  const line = `C:\\Tools\\run.exe ${'first second '.repeat(900)}${tail}`;
+  assert.match(maskSecrets(line), /characters left out\)$/);
+  assert.ok(shownLine(maskCommand(line)).beyond.length > 0);
 });
