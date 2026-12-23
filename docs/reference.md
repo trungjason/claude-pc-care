@@ -1,6 +1,7 @@
 # Command reference
 
-The skills run these for you. To run one yourself, go to the plugin folder and use `node bin/pc-care.js <command>`.
+The skills run these for you. To run one yourself, go to the plugin folder
+(`~/.claude/plugins/cache/pc-care/pc-care/<version>`) and use `node bin/pc-care.js <command>`.
 `<session-id>` is your Claude Code session id. Flags may be written `--name value` or `--name=value`.
 
 Exit codes: `0` fine, `1` something failed or was refused, `2` unknown command.
@@ -14,10 +15,10 @@ Exit codes: `0` fine, `1` something failed or was refused, `2` unknown command.
 | `run status --session <id>` | Says whether a run is open. |
 | `scan disk --session <id> [--budget-s <seconds>]` | Scans the scope for space to reclaim. Default budget: 900 seconds. Needs a `disk-cleanup` run. |
 | `scan security --session <id> [--av-scan]` | Looks over the whole computer for signs of malware. `--av-scan` also starts the antivirus quick scan (up to 15 minutes); it takes no value. Needs a `security-scan` run. |
-| `report --session <id> [--json]` | Prints the last scan again. `--json` gives all details. |
+| `report --session <id> [--json]` | Prints the last scan again. Needs an open run. `--json` gives all details. |
 | `plan approve --session <id> <selectors...>` | Writes the plan. Replaces the earlier one. |
 | `plan show --session <id>` | Shows the plan. |
-| `act --session <id>` | Carries out the approved plan, once. |
+| `act --session <id>` | Carries out the approved plan, once. In Claude Code it has to be a command of its own, not on one line with `plan approve`. |
 | `evidence <finding-id> --session <id>` | Writes what is known about a security finding, with drafts. Nothing is sent. Also works after the run ended or expired. |
 | `quarantine list` | Lists quarantined batches with size, place and date. |
 | `quarantine purge --run <run-id>` | Deletes one batch for good. |
@@ -31,7 +32,7 @@ There is also an internal `hook` command that Claude Code calls for the guard.
 
 | Selector | Picks |
 |---|---|
-| `<id>` | One finding, with its first action |
+| `<id>` | One finding, with its first action. The id of a line that sums up several small items picks all of them |
 | `<id>@<action>` | One finding with another of its actions |
 | `tier:safe`, `tier:check`, `tier:yours` | Disk findings of a tier. Items that need care are left out until named by id. |
 | `severity:likely`, `severity:suspicious`, `severity:look` | A security group. Security findings are still only taken when named by id. |
@@ -56,10 +57,11 @@ Everything is kept in `~/.pc-care` on every system. The environment variable `PC
 | `pc-care.log` | Messages from scans |
 | `guard.log` | Errors of the guard |
 | `quarantine/index.json` | Where the quarantine folders are |
-| `quarantine/<run-id>/` | Quarantined items (when your home folder is on the same drive) |
+| `quarantine/<run-id>/` | Quarantined items, only if the folder at the top of the home drive cannot be used |
 | `evidence/<date>-<name>/` | Evidence bundles (private files and files to share) |
 
-On other drives, quarantine is `.pc-care-quarantine` at the top of the drive. Each batch has a `manifest.json`
+Quarantine is `.pc-care-quarantine` at the top of the drive an item was on, the home drive too (hidden on Windows).
+`quarantine list` shows the place. Each batch has a `manifest.json`
 with the original places; files up to 100 MB also get a SHA-256 hash. Files of 100 to 500 MB therefore have no
 VirusTotal link once they have been put back.
 

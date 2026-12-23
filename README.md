@@ -28,9 +28,9 @@ More in [docs/safety.md](docs/safety.md).
 
 ## Requirements
 
-- [Node.js](https://nodejs.org) 20 or newer, on your `PATH`.
-- Claude Code. The skills need a version that fills in `${CLAUDE_SESSION_ID}`; this plugin was tested with 2.1.357.
-  If in doubt, update Claude Code.
+- [Node.js](https://nodejs.org) 20 or newer, on your `PATH`. Without it the guard does not run, and Claude Code shows
+  a hook error.
+- Claude Code 2.1.139 or newer; tested with 2.1.357. In an older version the guard may not work.
 
 ## Install
 
@@ -71,6 +71,9 @@ Some actions can't be undone: deleting for good (used for many caches), system c
 Docker clean-ups, emptying a bin, stopping a program and uninstalling. The report and the permission prompt say which.
 
 Ask Claude to "put it back", or see [docs/safety.md](docs/safety.md) for the commands.
+
+**Before you uninstall the plugin**, put back or empty what is in quarantine. Uninstalling leaves those files where
+they are, but takes away the commands that restore them.
 
 ## Which systems
 
