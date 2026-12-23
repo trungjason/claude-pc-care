@@ -18,7 +18,7 @@ checked always, open run or not: `act`, `restore`, `quarantine purge` and the an
   Changes have to go through `pc-care act`.
 - Writing into pc-care's own data folder, so a plan can only be made by `pc-care plan approve`.
 - `pc-care act`, `restore` or `quarantine purge` on one line with another pc-care command or with code the guard cannot
-  look into, or with variables in it. The prompt describes how things stand before the line runs, so each of them has to
+  look into, or with variables in it or in the name of the program or script that is run. The prompt describes how things stand before the line runs, so each of them has to
   run on its own, written out in full. `plan approve` and `act` are therefore always two commands.
 
 **You are asked first**
@@ -39,6 +39,8 @@ checked always, open run or not: `act`, `restore`, `quarantine purge` and the an
   your session.
 - It catches mistakes and overreach. It is **not** a defence against a **determined** bypass, for example a
   script written on purpose to delete files.
+- It reads the command, not the files a command runs, and only at the moment you are asked. A script on the same line as
+  `pc-care act` (`./x.sh; ...`), or a plan that is changed while the prompt is open, is **not** caught.
 - It does not check other tools, such as ones added by other plugins or servers.
 - It needs Node on the `PATH`. Without Node it does not run, and Claude Code shows a hook error.
 
@@ -74,8 +76,9 @@ node bin/pc-care.js quarantine purge --older-than 30d
 - On Linux, a file quarantined from a folder kept in memory (often `/tmp`) is lost at the next restart; the plan says so.
 - Restore or empty the quarantine before you uninstall the plugin: the commands go with it, the files stay.
 
-Right before it acts, pc-care looks again. A temporary file that was used since the scan is skipped (`changed`), and a
-duplicate is left alone when the copy to keep is not the one of the scan any more (`kept-copy-changed`).
+Right before it acts, pc-care looks again. Skipped as `changed`: a temporary file used since the scan, a duplicate edited
+since the scan, and, when they would be deleted for good, a large file, an old installer or build output changed since
+the scan. A duplicate is also left alone when the copy to keep is not the one of the scan any more (`kept-copy-changed`).
 
 **These can't be undone:** deleting for good (much of the Safe tier, because it rebuilds itself), system clean-up
 commands, Docker clean-ups (prunes), emptied bins, a stopped program (unsaved work is lost) and an uninstall.

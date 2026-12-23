@@ -14,7 +14,7 @@ const LIN = { tool: 'Bash', platform: 'linux', userHome: LIN_HOME, home: LIN_HOM
 const WIN_PS = { tool: 'PowerShell', platform: 'win32', userHome: WIN_HOME, home: WIN_HOME + '\\.pc-care', pluginRoot: WIN_ROOT, env: {} };
 const WIN_BASH = { ...WIN_PS, tool: 'Bash' };
 
-const EMPTY = { destructive: [], interpreter: [], elevation: [], sensitive: [], dataDirWrite: false, pcCare: null, pcCareCalls: [] };
+const EMPTY = { destructive: [], interpreter: [], elevation: [], sensitive: [], dataDirWrite: false, pcCare: null, pcCareCalls: [], variableCommand: false };
 
 // [command, options, expected fields]. An array expects those entries (subset), `[]` expects none,
 // anything else is compared with deepEqual.

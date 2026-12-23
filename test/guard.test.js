@@ -304,6 +304,62 @@ test('A1: what the prompt could not show truthfully is denied: a variable, xargs
   assert.equal(decision(g.ask(g.shell('python -c "run(\'pc-care.js\', \'act\')"', { session_id: 'B' }))), 'ask');
 });
 
+test('R1: pc-care through a variable is denied when the line names act, restore, purge or the antivirus scan', (t) => {
+  const g = setup(t);
+  g.approve('a1');
+  const cli = '/x/pc-care/bin/pc-care.js';
+  const lines = {
+    Bash: [
+      `CLI="${cli}"; node "$CLI" act --session A`, `CLI=${cli}; node $CLI quarantine purge --run r`, `CLI="${cli}" && node "\${CLI}" restore r1`,
+      `c="${cli}"; node "$c" scan security --session A --av-scan`, `node=node; $node ${cli} act --session A`, `D="node ${cli}"; $D act --session A`,
+      `D="node ${cli} act --session A"; bash -c "$D"`, `node "$(ls /x/pc-care/bin/*.js)" act --session A`, `CLI=${cli}; node --require ./x.js "$CLI" act --session A`,
+      `CLI=${cli}; sudo node "$CLI" act --session A`, `CLI=${cli}; echo r1 | xargs node "$CLI" restore`,
+      `cmd //c "set C=${cli}& node %C% act --session A"`,
+    ],
+    PowerShell: [
+      `$cli="${cli}"; node $cli act --session A`, `$cli = '${cli}'; & node $cli restore r1`, `$c="${cli}"; node "$c" scan security --session A --av-scan`,
+      `$n="node"; & $n ${cli} act --session A`, `$n="node"; . $n ${cli} act --session A`, `$r = & $n ${cli} act --session A`,
+    ],
+  };
+  for (const [tool_name, list] of Object.entries(lines)) {
+    for (const session_id of ['A', 'B']) {
+      for (const line of list) {
+        const r = g.ask(g.shell(line, { tool_name, session_id }));
+        assert.equal(decision(r), 'deny', `${session_id} ${line}`);
+        assert.match(reason(r), /written out in full/, line);
+      }
+    }
+  }
+});
+
+test('R1: cmd //c, nodejs and node options with a value do not hide the CLI', (t) => {
+  const g = setup(t);
+  g.approve('a1');
+  const lines = ['cmd //c "node C:\\x\\bin\\pc-care.js act --session A"', 'cmd //k "node x/pc-care.js act --session A"', 'cmd //r node x/pc-care.js act --session A', 'cmd /c "node x/pc-care.js act --session A"',
+    'node --require ./x.js x/pc-care.js act --session A', 'node -r ./x.js x/pc-care.js act --session A', 'node --import ./x.mjs --no-warnings x/pc-care.js act --session A',
+    'node --some-new-option value x/pc-care.js act --session A', 'nodejs x/pc-care.js act --session A'];
+  for (const session_id of ['A', 'B']) {
+    for (const line of lines) {
+      const r = g.ask(g.shell(line, { session_id }));
+      assert.equal(decision(r), 'ask', `${session_id} ${line}`);
+      assert.match(reason(r), /Title a1/, line);
+    }
+  }
+  for (const line of ['cmd //c "del x.txt"', 'cmd //q //c del x.txt', 'X="a b" rm x']) assert.equal(decision(g.ask(g.shell(line))), 'deny', line);
+});
+
+test('R1: lines that only mention pc-care, and variables without it, stay without a decision', (t) => {
+  const g = setup(t);
+  const lines = {
+    Bash: ['git commit -m "pc-care: act asks first, restore and purge too"', 'git commit -m "pc-care: act $VERSION"', 'grep "pc-care act" docs', 'grep -rn "pc-care act" "$DIR"', 'cd pc-care && npm test',
+      'cd pc-care && node --test test/act.test.js', 'cd pc-care && node "$DIR/act.js"', 'MSG="pc-care: act $X"; git commit -m "$MSG"', 'node "$SCRIPT" act', '$TOOL purge', 'node $X', 'echo "$HOME/pc-care"; $EDITOR notes.txt'],
+    PowerShell: ['$msg="pc-care: act"; git commit -m $msg', '$msg = "pc-care: act"; $msg', '$x | Select-String "pc-care act"', 'node $script act', '& $tool purge'],
+  };
+  for (const [tool_name, list] of Object.entries(lines)) {
+    for (const session_id of ['A', 'B']) for (const line of list) assert.equal(g.ask(g.shell(line, { tool_name, session_id })), null, `${session_id} ${line}`);
+  }
+});
+
 test('a describer that throws keeps the ask and the other reasons', (t) => {
   const g = setup(t);
   g.batch(RUN_ID, '2026-06-01T10:10:10.000Z');
