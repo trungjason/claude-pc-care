@@ -22,7 +22,11 @@ The first line of the output names the folder. It holds the user's name: tell th
 | `Look through <file>` | An ordinary word in it is also a name of this PC. Probably chance; one look through the file is enough. |
 | `Note: the scan was made ... ago` | The PC may have changed since. From a day on, offer a new scan. |
 | `Note: the full name of the account is not known` | Nothing looked for their full name. They should. |
-| `Note: the file name was changed ...` | A name of this PC was in it. Search by the hash, not by the name. |
+| `Note: the file name was changed ...` | A name of this PC was in it. Search by the hash, not by the name. If there is no hash, or it may be of another version, no search is possible: say so. |
+| `Note: a detection name was changed ...` | A name of this PC was in it. The user compares it with the name their antivirus shows; do not search it. |
+| `Note: no program file is known ...` | The finding is about a command, a line or an extension. There is no file to send, no hash and no draft for an antivirus maker. |
+| `Note: no hash and so no VirusTotal link ...` | The reason follows. A search is possible by name only. If the file changed, offer a new scan. |
+| `Note: ... is not certain that the hash is ...` | The hash may be of another version of the file. Do not search by it; a new scan gives a sure one, if the file is still in its place. |
 | `... was not written` | It still held something private after redaction. Leave it out; do not rebuild it by hand. |
 
 What redaction cannot find: private words pc-care does not know, such as a customer or project in a file, program or task name.
@@ -34,7 +38,7 @@ What redaction cannot find: private words pc-care does not know, such as a custo
 | Value | Meaning | Link and search by hash |
 |---|---|---|
 | `file` | The file has not changed since the scan | Yes |
-| `quarantine-record` | Taken when the file was moved to quarantine, and it matches the scan | Yes |
+| `quarantine-record` | Taken when the file was moved to quarantine; nothing changed it between the scan and the move, or after it was put back | Yes |
 | `quarantined-copy` | Read from the copy in quarantine | Yes |
 | `file-now` | The scan did not note enough to compare | No, may be another version |
 | `file-touched` | The name, place or permissions changed since the scan | No, may be another version |
@@ -42,9 +46,12 @@ What redaction cannot find: private words pc-care does not know, such as a custo
 
 No hash at all: the file changed since the scan, is gone, is too big (over 500 MB), or cannot be read. If it changed, offer a new scan and give no hash.
 
+The quarantine records a hash for files up to 100 MB. A bigger one (100 to 500 MB) that was put back shows as `file-touched`, so it has no link until a new scan.
+
 ## Looking it up
 
-- The VirusTotal link looks up a hash. Opening it tells VirusTotal the hash and sends no file. Uploading a file there shares it with others: do not suggest it.
+- Before any search, name the exact words and wait for a yes, each time: the file name and the hash, nothing else.
+- The VirusTotal link looks up a hash. The user opens it, not you. That tells VirusTotal the hash and sends no file. Uploading a file there shares it with others: do not suggest it.
 - "Not found" means nobody has uploaded that file. It does not mean that it is harmless.
 - A file name proves little, as anybody can use it. A match of the hash counts for more.
 
@@ -52,7 +59,7 @@ No hash at all: the file changed since the scan, is gone, is too big (over 500 M
 
 Two cases, and the draft has a text for each: **A, undetected malware** (the user believes it is malicious and it was not stopped), and **B, false positive** (the antivirus reports something the user trusts).
 
-1. Check the page. Pages and rules change: look up the maker's present submission page and what it asks for (this search holds nothing about the user), and compare it with the draft.
+1. Check the page. Pages and rules change: look up the maker's present submission page and what it asks for (name these words too and wait for a yes; they hold nothing about the user or the file), and compare it with the draft.
 2. The user reads the draft and fills in the parts in [brackets].
 3. The user packs the file as `report.md` says: a zip with the password `infected`, made with a tool that can set one. pc-care does not copy, pack or send it.
 4. The user opens the page, uploads the zip and pastes the text.
@@ -76,7 +83,7 @@ It helps when the antivirus finds nothing, the hash is unknown, and the user sti
 | [MacRumors](https://forums.macrumors.com/) | macOS, general help | Check first that the page is still there and which section fits |
 | [Ubuntu Community Hub](https://discourse.ubuntu.com/c/support-and-help/306) | Linux, general help | |
 
-- Suggest one that fits the system, and search it for the file name or hash first (after the user's yes to the words).
+- Suggest one that fits the system, and search it for the file name or hash first (only after the user's yes to the exact words).
 - The user reads the rules of the forum, posts, and answers in their own topic only.
 - They give nobody remote access or a password.
 
